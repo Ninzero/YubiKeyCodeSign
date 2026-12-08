@@ -1,0 +1,7 @@
+/build/
+__pycache__/
+*.pyc
+/.build/
+/.swiftpm/
+/experiment-results.md
+.DS_Store
