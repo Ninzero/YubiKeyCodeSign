@@ -206,6 +206,15 @@ struct YubiKeyCodeSignApp: App {
     @NSApplicationDelegateAdaptor(SigningModel.self) private var model
 
     var body: some Scene {
+        SigningMenu(model: model)
+    }
+}
+
+private struct SigningMenu: Scene {
+    // Observe the delegate so both the menu items and the status icon refresh.
+    @ObservedObject var model: SigningModel
+
+    var body: some Scene {
         MenuBarExtra {
             Text(model.message)
             if let error = model.gitError {
