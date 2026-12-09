@@ -7,13 +7,12 @@ private let sshKeygen = "/usr/bin/ssh-keygen"
 
 private struct Request {
     let key: String
-    let keyIndex: Int
     let options: [String]
     let input: String?
 
     init?(_ args: [String]) {
         var i = 0, mode = "", namespace = ""
-        var keyIndex: Int?
+        var key: String?
         var options: [String] = []
         var positional: [String] = []
         while i < args.count {
@@ -26,7 +25,7 @@ private struct Request {
                 options.append(contentsOf: [flag, value])
                 if flag == "-Y" { mode = value }
                 if flag == "-n" { namespace = value }
-                if flag == "-f" { keyIndex = i + 1 }
+                if flag == "-f" { key = value }
                 i += 2
             } else if ["-U", "-q"].contains(flag) {
                 options.append(flag)
@@ -36,9 +35,8 @@ private struct Request {
                 i += 1
             } else { return nil }
         }
-        guard mode == "sign", namespace == "git", let keyIndex, !args[keyIndex].isEmpty, positional.count <= 1 else { return nil }
-        self.key = args[keyIndex]
-        self.keyIndex = keyIndex
+        guard mode == "sign", namespace == "git", let key, !key.isEmpty, positional.count <= 1 else { return nil }
+        self.key = key
         self.options = options.contains("-U") ? options : options + ["-U"]
         self.input = positional.first.flatMap { $0 == "-" ? nil : $0 }
     }
@@ -196,8 +194,12 @@ package enum GitSigner {
         print("Git 工作目录  " + (root ?? FileManager.default.currentDirectoryPath))
         print("SSH 签名程序  " + program)
         print("签名格式  " + format + "    自动提交签名  " + (autoSigns ? "开启" : "关闭"))
+        guard format == "ssh" else {
+            print("Git 将使用 \(format) 格式对应的签名程序。")
+            return
+        }
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        if URL(fileURLWithPath: program).resolvingSymlinksInPath() != executable || format != "ssh" {
+        if URL(fileURLWithPath: program).resolvingSymlinksInPath() != executable {
             print("当前 Git 配置有其他签名入口。以下预检适用于直接调用本 Helper 的 SSH 签名请求。")
         }
         var requested: PublicIdentity?
@@ -223,11 +225,7 @@ package enum GitSigner {
         } else if let issue = route.issue ?? checkAgent(runtime, expected: requested) {
             let config = GitSigningConfiguration(runtime: runtime)
             if let fallback = try? SSHFallback(profile: config.profile) {
-                if fallback.legacy || fallback.settings.format == "ssh" {
-                    print("预计转交 " + (fallback.legacy ? "1Password" : fallback.settings.program) + " · " + issue.explanation)
-                } else {
-                    print("原签名格式为 " + fallback.settings.format + " · " + issue.explanation)
-                }
+                print("预计转交 " + fallback.program + " · " + issue.explanation)
             }
         } else {
             print("预计使用 YubiKey · 签名服务已列出匹配的 9E 公钥")
@@ -255,33 +253,19 @@ package enum GitSigner {
             throw ServiceError("已撤下上次中断的 Git 签名配置，请重新执行本次 Git 操作。")
         }
         guard let request = Request(args) else {
-            let fallback = try SSHFallback(profile: config.profile)
             if signing {
-                guard fallback.legacy || fallback.settings.format == "ssh" else {
-                    throw ServiceError("原签名格式为 \(fallback.settings.format)，请锁定 YubiKey 后重试。")
-                }
                 SigningHistory.record(.unsupportedRequest, requested: nil, active: nil, in: runtime)
             }
-            let flags = args.prefix(while: { $0 != "--" })
-            let keyIndex = flags.lastIndex(of: "-f").map { $0 + 1 }
-            let managedIndex = keyIndex.flatMap { flags.indices.contains($0) && args[$0] == config.signingKey.path ? $0 : nil }
-            try fallback.run(args, replaceKeyAt: signing ? managedIndex : nil)
+            try SSHFallback(profile: config.profile).run(args)
         }
         let route = HardwareRoute(requested: PublicIdentity.fromFile(request.key), runtime: runtime)
         func record(_ reason: SigningReason) {
             SigningHistory.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint, in: runtime)
         }
         func useFallback(_ reason: SigningReason) throws -> Never {
-            let fallback = try SSHFallback(profile: config.profile)
-            guard fallback.legacy || fallback.settings.format == "ssh" else {
-                record(.retryOriginal)
-                throw ServiceError("本次 SSH 签名未完成。原签名格式为 \(fallback.settings.format)，请在接管撤下后重试。")
-            }
             record(reason)
-            do {
-                let managedKey = URL(fileURLWithPath: request.key).standardizedFileURL == config.signingKey.standardizedFileURL
-                try fallback.run(args, replaceKeyAt: managedKey ? request.keyIndex : nil)
-            } catch { record(.fallbackUnavailable); throw error }
+            do { try SSHFallback(profile: config.profile).run(args) }
+            catch { record(.fallbackUnavailable); throw error }
         }
         if let issue = route.issue { try useFallback(issue) }
         if let input = request.input {

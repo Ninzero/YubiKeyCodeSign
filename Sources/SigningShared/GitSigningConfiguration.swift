@@ -1,13 +1,9 @@
 import Darwin
 import Foundation
 
-/// Values in the order in which this Git invocation reads them, with the App's
-/// temporary profile omitted. This also preserves repository and command scope.
+/// The SSH signing program selected by Git, optionally ignoring the App's profile.
 package struct GitSigningSettings {
-    package var format = "openpgp"
-    package var program = "ssh-keygen"
-    package var key: String?
-    package var defaultKeyCommand: String?
+    package private(set) var program = "ssh-keygen"
 
     package init(excluding profile: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
         try self.init(file: nil, excluding: profile, environment: environment, neutral: false)
@@ -16,33 +12,24 @@ package struct GitSigningSettings {
     fileprivate init(file: URL? = nil, excluding profile: URL? = nil, environment: [String: String], neutral: Bool) throws {
         var args = file.map { ["--file", $0.path] } ?? []
         args.append("--includes")
-        args += ["--null", "--show-origin", "--get-regexp", #"^(gpg\.format|gpg\.ssh\.(program|defaultkeycommand)|user\.signingkey)$"#]
+        args += ["--null", "--show-origin", "--get-all", "gpg.ssh.program"]
         let result = try gitConfig(args, environment: environment, neutral: neutral)
         if result.status == 1 { return }
         guard result.status == 0 else { throw ServiceError("无法读取 Git 签名配置（Git \(result.status)）。") }
-        let fields = result.output.split(separator: 0)
+        let fields = result.output.split(separator: 0, omittingEmptySubsequences: false).dropLast()
         let excluded = profile?.standardizedFileURL.resolvingSymlinksInPath().path
         for i in stride(from: 0, to: fields.count, by: 2) {
             guard i + 1 < fields.count else { throw ServiceError("Git 配置来源不完整。") }
             let origin = String(decoding: fields[i], as: UTF8.self)
-            if origin.hasPrefix("file:") {
+            if let excluded, origin.hasPrefix("file:") {
                 let path = String(origin.dropFirst(5))
                 if URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path == excluded { continue }
             }
-            let item = String(decoding: fields[i + 1], as: UTF8.self).split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            guard item.count == 2 else { throw ServiceError("Git 签名配置缺少值。") }
-            let value = String(item[1])
-            switch item[0] {
-            case "gpg.format": format = value
-            case "gpg.ssh.program": program = value
-            case "user.signingkey": key = value
-            case "gpg.ssh.defaultkeycommand": defaultKeyCommand = value
-            default: break
-            }
+            program = String(decoding: fields[i + 1], as: UTF8.self)
         }
     }
 
-    package static func expandedPath(_ path: String) -> String {
+    private static func expandedPath(_ path: String) -> String {
         if path.hasPrefix("~/"), let home = ProcessInfo.processInfo.environment["HOME"] {
             return URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent(String(path.dropFirst(2))).path
         }
@@ -102,7 +89,6 @@ package struct GitSigningConfiguration {
     private let environment: [String: String]
     package var profile: URL { support.appendingPathComponent("git-session.config") }
     private var receipt: URL { support.appendingPathComponent("git-include.json") }
-    package var signingKey: URL { runtime.appendingPathComponent("active.pub") }
 
     package init(runtime: URL = SigningHistory.runtime,
                  environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -174,10 +160,6 @@ package struct GitSigningConfiguration {
         return "\"\(escaped)\""
     }
 
-    private func selectsHardware(_ settings: GitSigningSettings, helper: URL) -> Bool {
-        settings.format == "ssh" && settings.program == helper.path && settings.key == signingKey.path
-    }
-
     package func activate(helper: URL, include: URL, holding lock: Int32) throws {
         try withdraw(holding: lock)
         let fm = FileManager.default
@@ -194,7 +176,7 @@ package struct GitSigningConfiguration {
         let logicalFile = globalFile()
         let file = logicalFile.resolvingSymlinksInPath()
         let reference = include.path
-        let content = try "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = \(quoted(helper.path))\n[user]\n\tsigningkey = \(quoted(signingKey.path))\n"
+        let content = try "[gpg \"ssh\"]\n\tprogram = \(quoted(helper.path))\n"
         // Journal before publishing anything. Git ignores a missing include.
         let record = Registration(file: file.path, logicalFile: logicalFile.path, include: reference, transaction: UUID())
         try JSONEncoder().encode(record).write(to: receipt, options: .atomic)
@@ -202,7 +184,7 @@ package struct GitSigningConfiguration {
             try Data(content.utf8).write(to: profile, options: .atomic)
             try updateReference(record, adding: helper, holding: lock)
             let effective = try GitSigningSettings(environment: environment, neutral: true)
-            guard selectsHardware(effective, helper: helper) else { throw ServiceError("Git 全局签名配置已变化，请重试接管。") }
+            guard effective.program == helper.path else { throw ServiceError("Git 全局 SSH 签名程序已变化，请重试接管。") }
         } catch {
             try withdraw(holding: lock)
             throw error
@@ -249,7 +231,7 @@ package struct GitSigningConfiguration {
         if let helper {
             if try contains(record.include, in: file) {
                 let effective = try GitSigningSettings(environment: environment, neutral: true)
-                guard selectsHardware(effective, helper: helper) else {
+                guard effective.program == helper.path else {
                     throw ServiceError("全局配置中已有此应用的 include，但后续设置覆盖了它。请检查 include 顺序。")
                 }
                 return
@@ -268,7 +250,7 @@ package struct GitSigningConfiguration {
                 candidate.insert(contentsOf: (prefix + block).utf8, at: position)
                 try write(candidate)
                 let effective = try GitSigningSettings(file: preview, environment: environment, neutral: true)
-                if selectsHardware(effective, helper: helper) {
+                if effective.program == helper.path {
                     found = true
                     break
                 }

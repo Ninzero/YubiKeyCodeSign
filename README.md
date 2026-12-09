@@ -1,6 +1,6 @@
 # YubiKeyCodeSign
 
-macOS 菜单栏 Git 签名工具。开启“解锁时接管 Git 签名”后，插入配对的 YubiKey 并输入一次 PIV PIN，继承全局设置的提交和标签就可以用 9E 的 Ed25519 密钥签 SSH。未解锁、锁定、拔出或正常退出时，Git 使用用户自己的签名配置，例如 OpenPGP 或 1Password。
+macOS 菜单栏 Git 签名工具。开启“解锁时接管 Git SSH 签名程序”后，插入配对的 YubiKey 并输入一次 PIV PIN。当 Git 为提交或标签选中配对的 9E Ed25519 公钥时，应用通过 YubiKey 完成 SSH 签名。其他 SSH 密钥交给原签名程序。
 
 一次授权在锁屏后仍有效。授权期间，有权访问本机签名 socket 的进程可以请求 Git 签名。选择“锁定签名”或拔出钥匙可以结束授权。
 
@@ -8,23 +8,23 @@ macOS 菜单栏 Git 签名工具。开启“解锁时接管 Git 签名”后，�
 
 1. 打开匹配 Mac 芯片的 `YubiKeyCodeSign-版本-架构.dmg`。如果正在试用旧版，先在它的钥匙菜单中点“退出”。把映像中的 **YubiKeyCodeSign** 拖到旁边的 **Applications（应用程序）**，弹出映像，再从“应用程序”打开软件。它运行在菜单栏。
 2. 初次使用时选“配对此钥匙…”，核对序列号和 9E 公钥指纹。已配对的用户直接输入本次启动所需的 PIV PIN。菜单显示“YubiKey 可签名”后，本次插入已获授权。
-3. 先按平时的方式配置好 Git 的签名程序和密钥，然后在菜单勾选“解锁时接管 Git 签名”。此选项按用户保存，初始关闭。勾选时钥匙已经解锁，会立即生效。终端和 IDE 继续使用原来的 Git。
-4. 在使用全局签名设置的仓库运行 `git commit -S`。是否默认签名仍由 `commit.gpgSign` 或 `tag.gpgSign` 决定。可以在菜单中选择“锁定签名”、取消勾选或退出以恢复原签名方式。“登录时启动”可让菜单栏应用在登录后运行。
+3. 在需要使用 YubiKey 的仓库配置 SSH 签名和配对的 9E 公钥，然后在菜单勾选“解锁时接管 Git SSH 签名程序”。此选项按用户保存，初始关闭。勾选时钥匙已经解锁，会立即生效。终端和 IDE 继续使用原来的 Git。
+4. 在该仓库运行 `git commit -S`。是否默认签名仍由 `commit.gpgSign` 或 `tag.gpgSign` 决定。可以在菜单中选择“锁定签名”、取消勾选或退出以恢复原 SSH 签名程序。“登录时启动”可让菜单栏应用在登录后运行。
 
 ## Git 配置如何接管和恢复
 
-解锁后，服务向用户的全局 Git 配置加入一条 `include.path`。它指向安装包中的 `Contents/Resources/git-signing.inc`，后者读取当前用户的私有配置片段。片段只设置 `gpg.format=ssh`、`gpg.ssh.program` 和 `user.signingkey`。锁定、拔出或正常退出时，服务先撤下片段，再清理自己添加的引用。Git 随后重新读取用户的设置，包括期间修改过的密钥。在原位置移走应用后，Git 会跳过缺失的包含文件。
+开启接管并解锁后，服务向用户的全局 Git 配置加入一条 `include.path`。它指向安装包中的 `Contents/Resources/git-signing.inc`，后者读取当前用户的私有配置片段。片段只设置 `gpg.ssh.program`。锁定、拔出或正常退出时，服务撤下片段并清理自己添加的引用。在原位置移走应用后，Git 会跳过缺失的包含文件。
 
-仓库或 worktree 中单独指定的值按 Git 原有优先级生效。比如工作仓库一直要用 PGP，可以在该仓库设置：
+`gpg.format` 和 `user.signingkey` 始终由 Git 按原有优先级读取。OpenPGP 和 X.509 仓库继续使用各自的签名程序。要在某个仓库使用 YubiKey，可以按下面的示例配置，并将路径换成自己保存的 9E 公钥文件。
 
 ```sh
-git config --local gpg.format openpgp
-git config --local user.signingkey '工作用PGP指纹'
+git config --local gpg.format ssh
+git config --local user.signingkey ~/.ssh/yubikey-9e.pub
 ```
 
-Git 按项合并配置。只在仓库指定 PGP 指纹、从全局继承格式时，接管期间会得到 SSH 格式和 PGP 指纹。请将格式和密钥一起设置，也可以放在已有的目录级 `includeIf` 规则中。全局文件内按书写顺序读取，通常将目录规则放在全局默认值之后。
+也可以使用 Git 支持的内联公钥，或由 `gpg.ssh.defaultKeyCommand` 动态选钥。仓库或 worktree 单独指定的 `gpg.ssh.program` 优先于应用的全局配置片段。
 
-如果菜单进程或服务单独中断，另一方会尝试清理。突然断电可能留下活动片段。如果重启后 Git 先于 App 读取了片段，签名入口会检查服务实例锁，清理失效的接管并提示重新提交。下一次 Git 操作使用原配置。已经进入 SSH 签名的请求遇到硬件故障时，若原来也是 SSH，入口使用原程序和原密钥；若原来是 PGP，请撤下接管后重试。原程序拒绝签名时，Git 会报告失败。
+如果菜单进程或服务单独中断，另一方会尝试清理。突然断电可能留下活动片段。如果重启后 Git 先于 App 使用了片段中的 SSH 签名程序，签名入口会检查服务实例锁，清理失效的接管并提示重新提交。硬件签名失败时，入口把 Git 的原始参数交给原 SSH 签名程序，由它使用本次请求的密钥签名。原程序拒绝签名时，Git 会报告失败。
 
 ### 从旧版迁移
 

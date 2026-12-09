@@ -228,7 +228,7 @@ struct YubiKeyCodeSignApp: App {
             if model.state == "error" { Button("重新启动签名服务") { model.start() } }
             Divider()
             Button("最近签名记录…") { model.showSigningHistory() }
-            Toggle("解锁时接管 Git 签名", isOn: Binding(get: { model.managesGit }, set: { enabled in model.setManagesGit(enabled) }))
+            Toggle("解锁时接管 Git SSH 签名程序", isOn: Binding(get: { model.managesGit }, set: { enabled in model.setManagesGit(enabled) }))
             Button(model.loginStatus == .enabled ? "关闭登录时启动" :
                     model.loginStatus == .requiresApproval ? "打开登录项设置…" : "登录时启动") { model.toggleLogin() }
             Divider()

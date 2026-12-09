@@ -69,32 +69,40 @@ final class GitConfigurationTests: XCTestCase {
         try box.git(["init", "-q", work.path])
         try box.git(["init", "-q", own.path])
         let team = box.root.appendingPathComponent("team.inc")
-        try box.git(["config", "--file", team.path, "gpg.format", "openpgp"])
+        try box.git(["config", "--file", team.path, "gpg.format", "ssh"])
         try box.git(["config", "--file", team.path, "user.signingkey", "TEAM"])
+        try box.git(["config", "--file", team.path, "gpg.ssh.program", "team-signer"])
         try box.git(["config", "--global", "include.path", "user-owned.inc"])
         try box.git(["config", "--global", "gpg.format", "openpgp"])
         try box.git(["config", "--global", "user.signingkey", "ORIGINAL"])
+        try box.git(["config", "--global", "gpg.ssh.program", "global-signer"])
         try box.git(["config", "--global", "includeIf.gitdir:\(work.path)/.path", team.path])
 
         try box.activate()
-        XCTAssertEqual(try box.git(["config", "gpg.format"], in: own), "ssh")
-        XCTAssertEqual(try box.git(["config", "user.signingkey"], in: own), box.takeover.signingKey.path)
-        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"], in: own), box.helper.path)
-        XCTAssertEqual(try box.git(["config", "gpg.format"], in: work), "openpgp")
-        XCTAssertEqual(try box.git(["config", "user.signingkey"], in: work), "TEAM")
-        try box.git(["config", "--local", "user.signingkey", "LOCAL"], in: own)
-        XCTAssertEqual(try box.git(["config", "gpg.format"], in: own), "ssh") // Inherited format.
-        try box.git(["config", "--local", "gpg.format", "openpgp"], in: own)
+        XCTAssertEqual(try box.git(["config", "--file", box.takeover.profile.path, "--name-only", "--list"]), "gpg.ssh.program")
         XCTAssertEqual(try box.git(["config", "gpg.format"], in: own), "openpgp")
+        XCTAssertEqual(try box.git(["config", "user.signingkey"], in: own), "ORIGINAL")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"], in: own), box.helper.path)
+        XCTAssertEqual(try box.git(["config", "gpg.format"], in: work), "ssh")
+        XCTAssertEqual(try box.git(["config", "user.signingkey"], in: work), "TEAM")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"], in: work), "team-signer")
+        try box.git(["config", "--local", "user.signingkey", "LOCAL"], in: own)
+        try box.git(["config", "--local", "gpg.ssh.program", "local-signer"], in: own)
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"], in: own), "local-signer")
         XCTAssertEqual(try box.git(["config", "user.signingkey"], in: own), "LOCAL")
 
+        try box.git(["config", "--global", "gpg.format", "x509"])
         try box.git(["config", "--global", "user.signingkey", "CHANGED"])
+        try box.git(["config", "--global", "gpg.ssh.program", "updated-signer"])
+        XCTAssertEqual(try box.git(["config", "gpg.format"], in: own), "x509")
+        XCTAssertEqual(try box.git(["config", "user.signingkey"]), "CHANGED")
         try box.git(["config", "--global", "test.unrelated", "also changed"])
         try box.git(["config", "--global", "--add", "include.path", "added-by-user.inc"])
         try box.withdraw()
         try box.withdraw()
-        XCTAssertEqual(try box.git(["config", "gpg.format"]), "openpgp")
+        XCTAssertEqual(try box.git(["config", "gpg.format"]), "x509")
         XCTAssertEqual(try box.git(["config", "user.signingkey"]), "CHANGED")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), "updated-signer")
         XCTAssertEqual(try box.git(["config", "test.unrelated"]), "also changed")
         XCTAssertEqual(try box.git(["config", "--global", "--get-all", "include.path"]), "user-owned.inc\nadded-by-user.inc")
     }
@@ -102,11 +110,13 @@ final class GitConfigurationTests: XCTestCase {
     func testInterruptedCleanupAndMigration() throws {
         let box = try GitSandbox()
         try box.activate()
+        XCTAssertThrowsError(try box.git(["config", "--get", "gpg.format"]))
+        XCTAssertThrowsError(try box.git(["config", "--get", "user.signingkey"]))
         let lock = box.global.appendingPathExtension("lock")
         try Data("other git operation".utf8).write(to: lock)
         XCTAssertThrowsError(try box.withdraw())
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.takeover.profile.path))
-        XCTAssertEqual(try box.git(["config", "--default", "openpgp", "--get", "gpg.format"]), "openpgp")
+        XCTAssertThrowsError(try box.git(["config", "--get", "gpg.ssh.program"]))
         XCTAssertEqual(try String(contentsOf: lock, encoding: .utf8), "other git operation")
         try FileManager.default.removeItem(at: lock)
         // A kill in the middle of our own atomic update can also leave a lock.
@@ -131,13 +141,13 @@ final class GitConfigurationTests: XCTestCase {
 
     func testExistingIncludeAndMovedBundle() throws {
         let box = try GitSandbox()
-        try box.git(["config", "--global", "gpg.format", "openpgp"])
+        try box.git(["config", "--global", "gpg.ssh.program", "original-signer"])
         try box.git(["config", "--global", "include.path", box.bridge.path])
         try box.activate()
-        XCTAssertEqual(try box.git(["config", "gpg.format"]), "ssh")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), box.helper.path)
         let moved = box.bridge.deletingLastPathComponent().appendingPathComponent("moved.inc")
         try FileManager.default.moveItem(at: box.bridge, to: moved)
-        XCTAssertEqual(try box.git(["config", "gpg.format"]), "openpgp")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), "original-signer")
         try box.withdraw()
         // This reference belonged to the user before the App was enabled.
         XCTAssertEqual(try box.git(["config", "--global", "include.path"]), box.bridge.path)
@@ -152,21 +162,22 @@ final class GitConfigurationTests: XCTestCase {
         try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
         let dotfiles = box.root.appendingPathComponent("versioned-config")
         let original = "[includeIf \"gitdir:does-not-match/\"]\n\tpath = other\n[include]\n\tpath = defaults.inc\n"
-        try Data("[gpg]\n\tformat = openpgp\n".utf8).write(to: gitDir.appendingPathComponent("defaults.inc"))
+        try Data("[gpg \"ssh\"]\n\tprogram = default-signer\n".utf8).write(to: gitDir.appendingPathComponent("defaults.inc"))
         try Data(original.utf8).write(to: dotfiles)
         let symlink = gitDir.appendingPathComponent("config")
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: dotfiles)
         let config = GitSigningConfiguration(runtime: box.runtime, environment: box.env)
         let fd = try box.serviceLock()
         try config.activate(helper: box.helper, include: box.bridge, holding: fd)
-        XCTAssertEqual(try box.git(["config", "gpg.format"]), "ssh")
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), box.helper.path)
         try config.withdraw(holding: fd)
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), "default-signer")
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlink.path), dotfiles.path)
         XCTAssertEqual(try String(contentsOf: dotfiles, encoding: .utf8), original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.global.path))
     }
 
-    func testGitSignsWithHardwareAndReturnsToOriginalPGPProgram() throws {
+    func testGitUsesSelectedFormatAndKeyAndRecoversAnOldProfile() throws {
         let box = try GitSandbox()
         let fm = FileManager.default
         try box.git(["init", "-q"])
@@ -179,27 +190,34 @@ final class GitConfigurationTests: XCTestCase {
         let tree = try box.git(["mktree"])
         let commit = ["commit-tree", "-S", tree, "-m", "test"]
         let calls = box.root.appendingPathComponent("pgp.calls")
-        XCTAssertThrowsError(try box.git(commit))
-        XCTAssertTrue(try String(contentsOf: calls, encoding: .utf8).contains("PGP-A"))
-        try fm.removeItem(at: calls)
 
         let agent = try box.directory.agent(box.runtime.appendingPathComponent("agent.sock"))
         let key = box.root.appendingPathComponent("hardware-key").path
         try runCommand("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key], in: box.root)
         try runCommand("/usr/bin/ssh-add", [key], in: box.root, env: agent)
         let keyData = try Data(contentsOf: URL(fileURLWithPath: key + ".pub"))
-        try keyData.write(to: box.takeover.signingKey)
+        let active = box.runtime.appendingPathComponent("active.pub")
+        try keyData.write(to: active)
         let allowed = box.root.appendingPathComponent("allowed")
         try (Data("test@example.org ".utf8) + keyData).write(to: allowed)
         try box.git(["config", "gpg.ssh.allowedSignersFile", allowed.path])
         try box.activate()
         XCTAssertFalse(try box.takeover.recoverIfAbandoned())
-        let oid = try box.git(commit)
+        XCTAssertThrowsError(try box.git(commit))
+        XCTAssertTrue(try String(contentsOf: calls, encoding: .utf8).contains("PGP-A"))
+        try fm.removeItem(at: calls)
+
+        let ssh = ["-c", "gpg.format=ssh", "-c", "user.signingkey=\(key).pub"]
+        let oid = try box.git(ssh + commit)
         XCTAssertTrue(try box.git(["cat-file", "-p", oid]).contains("BEGIN SSH SIGNATURE"))
         try box.git(["verify-commit", oid])
+        XCTAssertEqual(SigningHistory.recent(in: box.runtime).last?.reason, .signed)
         XCTAssertFalse(fm.fileExists(atPath: calls.path))
 
         try box.git(["config", "--global", "user.signingkey", "PGP-B"])
+        // A profile left by the previous version also selected the format and key.
+        try box.git(["config", "--file", box.takeover.profile.path, "gpg.format", "ssh"])
+        try box.git(["config", "--file", box.takeover.profile.path, "user.signingkey", active.path])
         box.stopOwner()
         // The first Git already selected SSH. Even a leftover working socket
         // may not sign after its owning service died.
@@ -229,19 +247,27 @@ final class GitConfigurationTests: XCTestCase {
         try box.git(["config", "--global", "user.signingkey", original + ".pub"])
         try box.activate()
         let tree = try box.git(["mktree"])
-        // The unavailable hardware session forces a same-format fallback.
+        // Git resolves each key before invoking the helper.
         for setting in ["~/normal-key.pub", "key::" + pub, "dynamic"] {
             if setting == "dynamic" {
                 try box.git(["config", "--global", "--unset", "user.signingkey"])
                 try box.git(["config", "--global", "gpg.ssh.defaultKeyCommand", "/usr/bin/ssh-add -L"])
+                XCTAssertThrowsError(try box.git(["config", "--get", "user.signingkey"]))
             } else {
                 try box.git(["config", "--global", "user.signingkey", setting])
+                XCTAssertEqual(try box.git(["config", "user.signingkey"]), setting)
             }
-            XCTAssertEqual(try box.git(["config", "user.signingkey"]), box.takeover.signingKey.path)
             let oid = try box.git(["commit-tree", "-S", tree, "-m", setting])
             try box.git(["verify-commit", oid])
         }
+
+        // Even an explicit request for active.pub belongs to Git.
+        let selected = box.runtime.appendingPathComponent("active.pub")
+        try Data(pub.utf8).write(to: selected)
+        try box.git(["config", "--global", "user.signingkey", "unavailable.pub"])
+        let oid = try box.git(["commit-tree", "-S" + selected.path, tree, "-m", "explicit key"])
+        try box.git(["verify-commit", oid])
         let calls = try String(contentsOf: box.root.appendingPathComponent("fallback.calls"), encoding: .utf8)
-        XCTAssertEqual(calls.components(separatedBy: .newlines).filter { !$0.isEmpty }.count, 3)
+        XCTAssertEqual(calls.components(separatedBy: .newlines).filter { !$0.isEmpty }.count, 4)
     }
 }
