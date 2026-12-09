@@ -3,27 +3,27 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-private func shellQuote(_ value: String) -> String {
-    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
-
 @MainActor
-final class SigningModel: ObservableObject {
+final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var state = "starting"
     @Published var message = "正在连接签名服务"
     @Published var serial = 0
     @Published var fingerprint = ""
     @Published var paired = false
     @Published var loginStatus = SMAppService.mainApp.status
+    @Published private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
+    @Published private(set) var gitError: String?
     private var sealingKey: SecKey?
     private var token = ""
     private var process: Process?
     private var control: FileHandle?
     private var pinPanel: PINPanel?
     private var errorOutput = ""
+    private var quitting = false
     private let writer = DispatchQueue(label: "YubiKeyCodeSign.control")
 
-    init() {
+    override init() {
+        super.init()
         signal(SIGPIPE, SIG_IGN)
         start()
     }
@@ -40,7 +40,7 @@ final class SigningModel: ObservableObject {
         let out = Pipe()
         let input = Pipe()
         task.executableURL = executable
-        task.arguments = ["--parent", String(getpid())]
+        task.arguments = ["--parent", String(getpid())] + (managesGit ? ["--manage-git"] : [])
         task.standardOutput = out
         task.standardInput = input
         task.standardError = FileHandle.nullDevice
@@ -61,11 +61,17 @@ final class SigningModel: ObservableObject {
                 }
             } catch { /* The service can close its output on exit. */ }
             guard let self, self.process === task else { return }
+            task.waitUntilExit()
             self.closePanel()
             self.process = nil
             self.control = nil
             self.state = "error"
             self.message = self.errorOutput.isEmpty ? "签名服务已退出，可重新启动" : self.errorOutput
+            let cleaned = self.cleanAbandonedSession(reportError: self.quitting)
+            if self.quitting {
+                self.quitting = false
+                NSApp.reply(toApplicationShouldTerminate: cleaned)
+            }
         }
     }
 
@@ -78,6 +84,7 @@ final class SigningModel: ObservableObject {
         serial = Int(event.serial ?? 0)
         fingerprint = event.fingerprint ?? ""
         message = event.message
+        gitError = event.gitError
         sealingKey = event.sealingKey.flatMap { try? PINEnvelope.publicKey($0) }
         if state == "error" { errorOutput = message }
         if state == "pin" && event.prompt { askForPIN() }
@@ -120,10 +127,11 @@ final class SigningModel: ObservableObject {
         if alert.runModal() == .alertFirstButtonReturn && expected == token { send(.pair) }
     }
 
-    func copyGitCommand() {
-        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/git-ssh-sign").path
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("git config --global gpg.ssh.program " + shellQuote(path), forType: .string)
+    func setManagesGit(_ enabled: Bool) {
+        guard managesGit != enabled else { return }
+        managesGit = enabled
+        UserDefaults.standard.set(managesGit, forKey: "manageGitSigning")
+        send(managesGit ? .enableGit : .disableGit)
     }
 
     func showSigningHistory() {
@@ -133,7 +141,7 @@ final class SigningModel: ObservableObject {
         if events.isEmpty {
             alert.informativeText = "暂无可读取的签名记录。使用此版本的 Helper 提交后可在这里查看。"
         } else {
-            alert.informativeText = "最近 \(events.count) 条，最新在上。转交记录表示 Helper 已选择 1Password，批准结果由 1Password 显示。"
+            alert.informativeText = "最近 \(events.count) 条，最新在上。转交记录表示已选择原 SSH 签名程序。"
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 465, height: 220))
             scroll.hasVerticalScroller = true
             let text = NSTextView(frame: scroll.contentView.bounds)
@@ -162,21 +170,50 @@ final class SigningModel: ObservableObject {
         loginStatus = SMAppService.mainApp.status
     }
 
-    func quit() {
+    private func cleanAbandonedSession(reportError: Bool) -> Bool {
+        do {
+            _ = try GitSigningConfiguration().recoverIfAbandoned()
+            return true
+        } catch {
+            gitError = error.localizedDescription
+            if reportError {
+                let alert = NSAlert(error: error)
+                alert.messageText = "Git 签名配置清理失败"
+                alert.runModal()
+            }
+            return false
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         closePanel()
-        try? control?.close()
-        if let task = process, task.isRunning { task.terminate() }
-        NSApp.terminate(nil)
+        guard !quitting else { return .terminateLater }
+        guard process != nil else { return cleanAbandonedSession(reportError: true) ? .terminateNow : .terminateCancel }
+        quitting = true
+        // EOF lets the owner withdraw its include before releasing agent.lock.
+        do { try control?.close() }
+        catch {
+            quitting = false
+            NSAlert(error: error).runModal()
+            return .terminateCancel
+        }
+        return .terminateLater
     }
 }
 
 @main
 struct YubiKeyCodeSignApp: App {
-    @StateObject private var model = SigningModel()
+    @NSApplicationDelegateAdaptor(SigningModel.self) private var model
 
     var body: some Scene {
         MenuBarExtra {
             Text(model.message)
+            if let error = model.gitError {
+                Text(error)
+                if model.state != "error" {
+                    Button("重试 Git 配置") { model.send(model.managesGit ? .enableGit : .disableGit) }
+                }
+            }
             if model.serial != 0 { Text("YubiKey \(String(model.serial)) · PIV 9E") }
             if !model.fingerprint.isEmpty {
                 Button("复制 9E 公钥指纹") {
@@ -191,11 +228,11 @@ struct YubiKeyCodeSignApp: App {
             if model.state == "error" { Button("重新启动签名服务") { model.start() } }
             Divider()
             Button("最近签名记录…") { model.showSigningHistory() }
-            Button("复制 Git 配置命令") { model.copyGitCommand() }
+            Toggle("解锁时接管 Git 签名", isOn: Binding(get: { model.managesGit }, set: { enabled in model.setManagesGit(enabled) }))
             Button(model.loginStatus == .enabled ? "关闭登录时启动" :
                     model.loginStatus == .requiresApproval ? "打开登录项设置…" : "登录时启动") { model.toggleLogin() }
             Divider()
-            Button("退出") { model.quit() }.keyboardShortcut("q")
+            Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
         } label: {
             Image(systemName: model.state == "ready" ? "key.fill" : "key")
                 .accessibilityLabel("YubiKeyCodeSign")

@@ -3,13 +3,13 @@ import Foundation
 
 package enum SigningReason: String, Codable {
     case signed, keyMismatch, noSession, unsafeRuntime, unreadableKey, agentUnreachable, agentRefused
-    case unsupportedRequest, inputUnavailable, signatureExists, outputFailed, fallbackUnavailable
+    case unsupportedRequest, inputUnavailable, signatureExists, outputFailed, fallbackUnavailable, retryOriginal
 
     var action: String {
         switch self {
         case .signed: return "YubiKey 已签名"
-        case .outputFailed, .fallbackUnavailable: return "签名失败"
-        default: return "转交 1Password"
+        case .outputFailed, .fallbackUnavailable, .retryOriginal: return "签名失败"
+        default: return "转交原 SSH 签名程序"
         }
     }
 
@@ -26,7 +26,8 @@ package enum SigningReason: String, Codable {
         case .inputUnavailable: return "无法读取待签名文件"
         case .signatureExists: return "目标签名文件已存在"
         case .outputFailed: return "无法读写签名输入或输出"
-        case .fallbackUnavailable: return "无法启动 1Password 签名程序"
+        case .fallbackUnavailable: return "无法使用原 SSH 签名程序或密钥"
+        case .retryOriginal: return "请按原 Git 签名配置重试"
         }
     }
 }

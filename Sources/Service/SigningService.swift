@@ -10,6 +10,10 @@ final class SigningService {
     private let runtime: URL
     private let pairFile: URL
     private let instanceLock: Int32
+    private let git = GitSigningConfiguration()
+    private let executable: URL
+    private var gitEnabled: Bool
+    private var gitError: String?
     private let usb = USBMonitor.shared
     private var pair: PairedDevice?
     private var token = UUID().uuidString
@@ -25,24 +29,20 @@ final class SigningService {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    init(parent: pid_t, trust: DeviceTrust) throws {
+    init(parent: pid_t, trust: DeviceTrust, executable: URL, gitEnabled: Bool) throws {
         self.parent = parent
         self.trust = trust
+        self.executable = executable
+        self.gitEnabled = gitEnabled
         runtime = SigningHistory.runtime
         pairFile = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/YubiKeyCodeSign/paired-device.json")
         if let data = try? Data(contentsOf: pairFile) { pair = try? JSONDecoder().decode(PairedDevice.self, from: data) }
-        if mkdir(runtime.path, 0o700) != 0 && errno != EEXIST { throw POSIXError(.EACCES) }
-        guard SigningHistory.isPrivateDirectory(runtime) else { throw ServiceError("临时目录权限无效。") }
-        let fd = open(runtime.appendingPathComponent("agent.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(.EACCES) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            close(fd)
-            throw ServiceError("另一个 YubiKeyCodeSign 实例正在运行。")
-        }
+        guard let fd = try git.acquireServiceLock() else { throw ServiceError("另一个 YubiKeyCodeSign 实例正在运行。") }
         instanceLock = fd
         unlink(runtime.appendingPathComponent("agent.sock").path)
         unlink(runtime.appendingPathComponent("active.pub").path)
+        updateGit()
         usb.onRemoval = { [weak self] in self?.revoke() }
     }
 
@@ -57,7 +57,8 @@ final class SigningService {
     private func status(_ state: String, _ message: String, prompt: Bool = false) {
         let event = ServiceStatus(state, token: token, message: message, paired: pair != nil,
                                   serial: card?.identity.serial, fingerprint: card?.fingerprint,
-                                  sealingKey: state == "pin" ? vault?.publicRepresentation : nil, prompt: prompt)
+                                  sealingKey: state == "pin" ? vault?.publicRepresentation : nil, prompt: prompt,
+                                  gitError: gitError)
         guard event != lastStatus else { return }
         lastStatus = event
         Self.emit(event)
@@ -69,12 +70,27 @@ final class SigningService {
         }
     }
 
+    private func updateGit() {
+        do {
+            if gitEnabled, server != nil {
+                let bin = executable.deletingLastPathComponent()
+                try git.activate(helper: bin.appendingPathComponent("git-ssh-sign"),
+                                 include: bin.deletingLastPathComponent().appendingPathComponent("Resources/git-signing.inc"),
+                                 holding: instanceLock)
+            } else {
+                try git.withdraw(holding: instanceLock)
+            }
+            gitError = nil
+        } catch { gitError = error.localizedDescription }
+    }
+
     func revoke() {
         token = UUID().uuidString
         ciphertext = nil
         vault = nil
         server?.stop()
         server = nil
+        updateGit()
         unlink(runtime.appendingPathComponent("active.pub").path)
         usb.clear()
         if let old = card { Task { await old.connection.close(error: nil) } }
@@ -158,6 +174,12 @@ final class SigningService {
     }
 
     func control(_ command: Control) async {
+        if command.op == .enableGit || command.op == .disableGit {
+            gitEnabled = command.op == .enableGit
+            updateGit()
+            if let lastStatus { status(lastStatus.state, lastStatus.message) }
+            return
+        }
         if command.op == .refresh {
             if server == nil { revoke() }
             nextScan = .now
@@ -202,8 +224,9 @@ final class SigningService {
                 }
                 try Data(card.identity.publicKey.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
                 ciphertext = sealed
+                updateGit()
                 status("ready", "YubiKey 可签名")
-            case .refresh: break
+            case .refresh, .enableGit, .disableGit: break
             }
         } catch { if token == command.token { fail(error, manual: true) } }
     }

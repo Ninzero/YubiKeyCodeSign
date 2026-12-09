@@ -5,23 +5,15 @@ import Foundation
 
 private let sshKeygen = "/usr/bin/ssh-keygen"
 
-private func handOff(_ program: String, _ arguments: [String], onFailure: (() -> Void)? = nil) -> Never {
-    let argv = ([program] + arguments).map { strdup($0) } + [nil]
-    argv.withUnsafeBufferPointer { ptr in _ = execv(program, ptr.baseAddress!) }
-    let error = errno
-    onFailure?()
-    let message = "\(program): \(String(cString: strerror(error)))\n"
-    FileHandle.standardError.write(Data(message.utf8))
-    exit(127)
-}
-
 private struct Request {
     let key: String
+    let keyIndex: Int
     let options: [String]
     let input: String?
 
     init?(_ args: [String]) {
-        var i = 0, mode = "", namespace = "", path = ""
+        var i = 0, mode = "", namespace = ""
+        var keyIndex: Int?
         var options: [String] = []
         var positional: [String] = []
         while i < args.count {
@@ -34,7 +26,7 @@ private struct Request {
                 options.append(contentsOf: [flag, value])
                 if flag == "-Y" { mode = value }
                 if flag == "-n" { namespace = value }
-                if flag == "-f" { path = value }
+                if flag == "-f" { keyIndex = i + 1 }
                 i += 2
             } else if ["-U", "-q"].contains(flag) {
                 options.append(flag)
@@ -44,8 +36,9 @@ private struct Request {
                 i += 1
             } else { return nil }
         }
-        guard mode == "sign", namespace == "git", !path.isEmpty, positional.count <= 1 else { return nil }
-        self.key = path
+        guard mode == "sign", namespace == "git", let keyIndex, !args[keyIndex].isEmpty, positional.count <= 1 else { return nil }
+        self.key = args[keyIndex]
+        self.keyIndex = keyIndex
         self.options = options.contains("-U") ? options : options + ["-U"]
         self.input = positional.first.flatMap { $0 == "-" ? nil : $0 }
     }
@@ -228,48 +221,80 @@ package enum GitSigner {
         if configuredKey == nil && route.issue != .noSession {
             print("需要实际签名请求才能确定路由。")
         } else if let issue = route.issue ?? checkAgent(runtime, expected: requested) {
-            print("预计转交 1Password · " + issue.explanation)
+            let config = GitSigningConfiguration(runtime: runtime)
+            if let fallback = try? SSHFallback(profile: config.profile) {
+                if fallback.legacy || fallback.settings.format == "ssh" {
+                    print("预计转交 " + (fallback.legacy ? "1Password" : fallback.settings.program) + " · " + issue.explanation)
+                } else {
+                    print("原签名格式为 " + fallback.settings.format + " · " + issue.explanation)
+                }
+            }
         } else {
             print("预计使用 YubiKey · 签名服务已列出匹配的 9E 公钥")
         }
     }
 
-    package static func run(_ args: [String], runtime: URL, fallback: String) throws {
+    package static func run(_ args: [String], runtime: URL) throws {
+        guard ProcessInfo.processInfo.environment["YKSIGN_SSH_HANDOFF"] == nil else {
+            throw ServiceError("原 SSH 签名程序再次调用了 git-ssh-sign，请检查 gpg.ssh.program。")
+        }
         if args == ["--diagnose"] { diagnose(runtime: runtime); return }
         if args == ["--recent"] {
             let recent = SigningHistory.recent(in: runtime)
             print(recent.isEmpty ? "暂无可读取的签名记录" : recent.reversed().map(\.description).joined(separator: "\n"))
             return
         }
+        let config = GitSigningConfiguration(runtime: runtime)
         if let y = args.firstIndex(of: "-Y"), y + 1 < args.count,
            ["verify", "find-principals", "match-principals", "check-novalidate"].contains(args[y + 1]) {
-            handOff(sshKeygen, args)
+            try executeSigner(URL(fileURLWithPath: sshKeygen), arguments: args)
+        }
+        let signing = args.firstIndex(of: "-Y").flatMap { args.dropFirst($0 + 1).first } == "sign"
+        if signing, try config.recoverIfAbandoned() {
+            SigningHistory.record(.retryOriginal, requested: nil, active: nil, in: runtime)
+            throw ServiceError("已撤下上次中断的 Git 签名配置，请重新执行本次 Git 操作。")
         }
         guard let request = Request(args) else {
-            if let y = args.firstIndex(of: "-Y"), args.dropFirst(y + 1).first == "sign" {
+            let fallback = try SSHFallback(profile: config.profile)
+            if signing {
+                guard fallback.legacy || fallback.settings.format == "ssh" else {
+                    throw ServiceError("原签名格式为 \(fallback.settings.format)，请锁定 YubiKey 后重试。")
+                }
                 SigningHistory.record(.unsupportedRequest, requested: nil, active: nil, in: runtime)
             }
-            handOff(fallback, args)
+            let flags = args.prefix(while: { $0 != "--" })
+            let keyIndex = flags.lastIndex(of: "-f").map { $0 + 1 }
+            let managedIndex = keyIndex.flatMap { flags.indices.contains($0) && args[$0] == config.signingKey.path ? $0 : nil }
+            try fallback.run(args, replaceKeyAt: signing ? managedIndex : nil)
         }
         let route = HardwareRoute(requested: PublicIdentity.fromFile(request.key), runtime: runtime)
         func record(_ reason: SigningReason) {
             SigningHistory.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint, in: runtime)
         }
-        func useFallback(_ reason: SigningReason) -> Never {
+        func useFallback(_ reason: SigningReason) throws -> Never {
+            let fallback = try SSHFallback(profile: config.profile)
+            guard fallback.legacy || fallback.settings.format == "ssh" else {
+                record(.retryOriginal)
+                throw ServiceError("本次 SSH 签名未完成。原签名格式为 \(fallback.settings.format)，请在接管撤下后重试。")
+            }
             record(reason)
-            handOff(fallback, args) { record(.fallbackUnavailable) }
+            do {
+                let managedKey = URL(fileURLWithPath: request.key).standardizedFileURL == config.signingKey.standardizedFileURL
+                try fallback.run(args, replaceKeyAt: managedKey ? request.keyIndex : nil)
+            } catch { record(.fallbackUnavailable); throw error }
         }
-        if let issue = route.issue { useFallback(issue) }
-        do {
-            if let input = request.input {
-                if FileManager.default.fileExists(atPath: input + ".sig") { useFallback(.signatureExists) }
-                guard let source = FileHandle(forReadingAtPath: input) else { useFallback(.inputUnavailable) }
-                if let signature = signWithHardware(request, source: source, runtime: runtime) {
-                    try publish(signature, nextTo: input)
-                    record(.signed)
-                    return
-                }
-            } else {
+        if let issue = route.issue { try useFallback(issue) }
+        if let input = request.input {
+            if FileManager.default.fileExists(atPath: input + ".sig") { try useFallback(.signatureExists) }
+            guard let source = FileHandle(forReadingAtPath: input) else { try useFallback(.inputUnavailable) }
+            if let signature = signWithHardware(request, source: source, runtime: runtime) {
+                do { try publish(signature, nextTo: input) }
+                catch { record(.outputFailed); throw error }
+                record(.signed)
+                return
+            }
+        } else {
+            do {
                 let source = try rewindableInput()
                 if let signature = signWithHardware(request, source: source, runtime: runtime) {
                     try FileHandle.standardOutput.write(contentsOf: signature)
@@ -278,11 +303,11 @@ package enum GitSigner {
                 }
                 try source.seek(toOffset: 0)
                 guard dup2(source.fileDescriptor, STDIN_FILENO) >= 0 else { throw POSIXError(.EIO) }
+            } catch {
+                record(.outputFailed)
+                throw error
             }
-        } catch {
-            record(.outputFailed)
-            throw error
         }
-        useFallback(checkAgent(runtime, expected: route.requested) ?? .agentRefused)
+        try useFallback(checkAgent(runtime, expected: route.requested) ?? .agentRefused)
     }
 }

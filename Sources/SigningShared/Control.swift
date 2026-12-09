@@ -6,7 +6,7 @@ package struct ServiceError: LocalizedError {
 }
 
 package struct Control: Codable, Sendable {
-    package enum Operation: String, Codable, Sendable { case pair, unlock, lock, refresh }
+    package enum Operation: String, Codable, Sendable { case pair, unlock, lock, refresh, enableGit, disableGit }
     package let op: Operation
     package let token: String
     package let sealedPIN: Data?
@@ -27,9 +27,11 @@ package struct ServiceStatus: Codable, Equatable {
     package let fingerprint: String?
     package let sealingKey: Data?
     package let prompt: Bool
+    package let gitError: String?
 
     package init(_ state: String, token: String = "", message: String, paired: Bool = false,
-                 serial: UInt? = nil, fingerprint: String? = nil, sealingKey: Data? = nil, prompt: Bool = false) {
+                 serial: UInt? = nil, fingerprint: String? = nil, sealingKey: Data? = nil, prompt: Bool = false,
+                 gitError: String? = nil) {
         self.state = state
         self.token = token
         self.message = message
@@ -38,5 +40,6 @@ package struct ServiceStatus: Codable, Equatable {
         self.fingerprint = fingerprint
         self.sealingKey = sealingKey
         self.prompt = prompt
+        self.gitError = gitError
     }
 }

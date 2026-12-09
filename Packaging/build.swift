@@ -73,7 +73,7 @@ func build() throws {
     defer { try? files.removeItem(at: temporary) }
     try files.createDirectory(at: licenses, withIntermediateDirectories: true)
     try files.copyItem(at: resources.appendingPathComponent("Info.plist"), to: contents.appendingPathComponent("Info.plist"))
-    for file in ["AppIcon.icns", "yubico-root.pem", "yubico-intermediate.pem"] {
+    for file in ["AppIcon.icns", "yubico-root.pem", "yubico-intermediate.pem", "git-signing.inc"] {
         try files.copyItem(at: resources.appendingPathComponent(file), to: packaged.appendingPathComponent(file))
     }
     try files.copyItem(at: project.appendingPathComponent("LICENSE"), to: licenses.appendingPathComponent(name + ".txt"))

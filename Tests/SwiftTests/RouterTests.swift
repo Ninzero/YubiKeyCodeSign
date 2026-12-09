@@ -11,14 +11,14 @@ private struct CommandFailed: LocalizedError {
 }
 
 @discardableResult
-private func runCommand(_ program: String, _ arguments: [String], in directory: URL, env: [String: String] = [:],
+func runCommand(_ program: String, _ arguments: [String], in directory: URL, env: [String: String] = [:],
                  input: Data = Data()) throws -> Data {
     let task = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
     task.executableURL = URL(fileURLWithPath: program)
     task.arguments = arguments
     task.currentDirectoryURL = directory
     task.environment = ["PATH": "/usr/bin:/bin", "HOME": directory.path, "GIT_CONFIG_NOSYSTEM": "1",
-                        "GIT_CONFIG_GLOBAL": "/dev/null", "SSH_ASKPASS_REQUIRE": "never"].merging(env) { _, value in value }
+                        "SSH_ASKPASS_REQUIRE": "never"].merging(env) { _, value in value }
     task.standardInput = stdin
     task.standardOutput = stdout
     task.standardError = stderr
@@ -32,7 +32,7 @@ private func runCommand(_ program: String, _ arguments: [String], in directory: 
     return output
 }
 
-private final class TestDirectory {
+final class TestDirectory {
     let url = URL(fileURLWithPath: "/private/tmp/yks-" + UUID().uuidString, isDirectory: true)
     private var agents: [Process] = []
     init() throws { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
@@ -78,10 +78,13 @@ final class RouterTests: XCTestCase {
         try fm.copyItem(at: key, to: active)
         let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("RouterFixture")
         let fallback = root.appendingPathComponent("fallback")
-        try fm.createSymbolicLink(at: fallback, withDestinationURL: binary)
+        try fm.copyItem(at: binary, to: fallback)
+        let global = root.appendingPathComponent("gitconfig")
+        let base = secondary.merging(["ROUTER_TEST_RUNTIME": hardware.path, "GIT_CONFIG_GLOBAL": global.path]) { _, new in new }
+        try runCommand("/usr/bin/git", ["config", "--global", "gpg.format", "ssh"], in: root, env: base)
+        try runCommand("/usr/bin/git", ["config", "--global", "gpg.ssh.program", fallback.path], in: root, env: base)
         func router(_ args: [String], input: Data = Data(), env: [String: String] = [:]) throws -> Data {
-            try runCommand(binary.path, [hardware.path, fallback.path] + args, in: root,
-                    env: secondary.merging(env) { _, value in value }, input: input)
+            try runCommand(binary.path, args, in: root, env: base.merging(env) { _, value in value }, input: input)
         }
         func diagnose(_ setting: String) throws -> String {
             let config = ["GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "user.signingkey", "GIT_CONFIG_VALUE_0": setting,
@@ -118,7 +121,7 @@ final class RouterTests: XCTestCase {
         try router(sign(other), input: message).write(to: signature)
         try verify()
         XCTAssertEqual(lastReason(), .keyMismatch)
-        XCTAssertTrue(try String(decoding: router(["--recent"]), as: UTF8.self).contains("转交 1Password"))
+        XCTAssertTrue(try String(decoding: router(["--recent"]), as: UTF8.self).contains("转交原 SSH 签名程序"))
         try runCommand("/usr/bin/ssh-add", ["-d", key.path], in: root, env: primary)
         try router(sign(key), input: message).write(to: signature)
         try verify()
