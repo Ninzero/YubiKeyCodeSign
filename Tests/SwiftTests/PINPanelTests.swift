@@ -4,7 +4,7 @@ import XCTest
 @testable import Menu
 
 final class PINPanelTests: XCTestCase {
-    @MainActor func testSubmitClearsPanelAndSendsOnlyDecryptableCiphertext() throws {
+    @MainActor func testPromptTakesKeyboardFocusAndClearsInputOnSubmit() throws {
         let app = NSApplication.shared
         let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
         let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
@@ -20,6 +20,10 @@ final class PINPanelTests: XCTestCase {
         let views = descendants(try XCTUnwrap(panel.contentView))
         let field = try XCTUnwrap(views.compactMap { $0 as? NSSecureTextField }.first)
         let button = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == "验证" })
+        controller.show()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.isKeyWindow)
+        XCTAssertIdentical(panel.firstResponder, try XCTUnwrap(field.currentEditor()))
         let sample = String(UUID().uuidString.prefix(8))
         field.stringValue = sample
         withExtendedLifetime(controller) { button.performClick(nil) }

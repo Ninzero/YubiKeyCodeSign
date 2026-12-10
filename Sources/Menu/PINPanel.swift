@@ -4,8 +4,9 @@ import AppKit
 @MainActor
 final class PINPanel: NSObject, NSWindowDelegate {
     let token: String
+    // A freshly launched menu bar app may be denied activation. Let the panel take key focus itself.
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 370, height: 150),
-                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                                styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
     private let field = NSSecureTextField()
     private let sealingKey: SecKey
     private let submitPIN: (Data) -> Void
@@ -16,6 +17,9 @@ final class PINPanel: NSObject, NSWindowDelegate {
         self.submitPIN = submit
         super.init()
         panel.title = "YubiKey 签名授权"
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         let label = NSTextField(labelWithString: "为 YubiKey \(serial) 的本次连接输入 PIV PIN")
@@ -48,7 +52,6 @@ final class PINPanel: NSObject, NSWindowDelegate {
 
     func show() {
         panel.center()
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
     }
