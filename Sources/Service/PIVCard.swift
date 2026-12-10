@@ -3,7 +3,7 @@ import Foundation
 import SigningShared
 import YubiKit
 
-struct PairedDevice: Codable, Equatable {
+struct PairedDevice: Codable, Equatable, Sendable {
     let serial: UInt
     let certificate: String
     let publicKey: String
@@ -23,48 +23,77 @@ protocol SigningSlot: Sendable {
     func sign(_ message: Data) async throws -> Data
 }
 
-struct PIVCard: SigningSlot {
-    let connection: USBSmartCardConnection
-    let session: PIVSession
-    let identity: PairedDevice
-    let publicKey: Curve25519.Signing.PublicKey
+/// Public information that can be retained while the reader is free.
+struct CardIdentity: Sendable {
+    let pairing: PairedDevice
     let sshKey: Data
+    let reader: String
     var fingerprint: String {
         "SHA256:" + Data(SHA256.hash(data: sshKey)).base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
+}
 
-    static func open(trust: DeviceTrust, serial: UInt?, expected: PairedDevice? = nil) async throws -> PIVCard {
-        let readers = try await USBSmartCardConnection.availableDevices()
-        guard !readers.isEmpty else { throw ReaderNotReady() }
-        guard serial != nil || readers.count == 1 else { throw ServiceError("请暂时只保留目标读卡器。") }
-        var lastError: Error = ReaderNotReady()
-        for reader in readers {
-            let connection: USBSmartCardConnection
-            do { connection = try await USBSmartCardConnection(slot: reader) }
-            catch { continue }
-            do {
-                let domain = try await SecurityDomainSession.makeSession(connection: connection)
-                let refs = try await domain.getKeyInformation().keys.filter { $0.kid == .scp11b }
-                guard refs.count == 1 else { throw ServiceError("未找到唯一的 SCP11b 设备凭据。") }
-                let bundle = try await domain.getCertificateBundle(for: refs[0])
-                let (key, fingerprint) = try trust.validate(bundle)
-                if let expected, expected.certificate != fingerprint { throw ServiceError("设备证书与配对记录不符。") }
-                let params = try SCP11KeyParams(keyRef: refs[0], pkSdEcka: key)
-                let session = try await PIVSession.makeSession(connection: connection, scpKeyParams: params)
-                let actual = try await session.getSerialNumber()
-                guard serial == nil || serial == actual else { throw ServiceError("设备序列号与目标不符。") }
-                let publicKey = try await slotKey(session)
-                let blob = SSHAgentProtocol.field(SSHAgentProtocol.algorithm) + SSHAgentProtocol.field(publicKey.rawRepresentation)
-                let identity = PairedDevice(serial: actual, certificate: fingerprint,
-                                            publicKey: "ssh-ed25519 " + blob.base64EncodedString())
-                guard expected == nil || expected == identity else { throw ServiceError("设备或 9E 公钥已更改，请重新配对。") }
-                return PIVCard(connection: connection, session: session, identity: identity, publicKey: publicKey, sshKey: blob)
-            } catch {
-                await connection.close(error: nil)
-                lastError = error
+struct PIVCard: SigningSlot {
+    let session: PIVSession
+    let identity: CardIdentity
+    let publicKey: Curve25519.Signing.PublicKey
+
+    @MainActor static func withCard<T>(trust: DeviceTrust, serial: UInt?, expected: CardIdentity? = nil,
+                                       until deadline: ContinuousClock.Instant,
+                                       checkAttachment: @escaping @MainActor () throws -> Void,
+                                       perform: @MainActor (PIVCard) async throws -> T) async throws -> T {
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            try checkAttachment()
+            var readers = CardConnection.readers
+            guard serial != nil || readers.count <= 1 else { throw ServiceError("请暂时只保留目标读卡器。") }
+            if let preferred = expected?.reader, let index = readers.firstIndex(of: preferred) {
+                readers.swapAt(0, index)
             }
+            var unavailable = false
+            var identityError: Error?
+            for (index, reader) in readers.enumerated() {
+                try checkAttachment()
+                let now = ContinuousClock.now
+                let share = now.duration(to: deadline) / (readers.count - index)
+                let connection: CardConnection
+                do { connection = try await CardConnection(reader: reader, until: now.advanced(by: share), checkAttachment: checkAttachment) }
+                catch .cancelled { throw CancellationError() }
+                catch { unavailable = true; continue }
+                defer { connection.close(error: nil) }
+                try checkAttachment()
+                let card: PIVCard
+                do { card = try await identify(connection, reader: reader, trust: trust, serial: serial, expected: expected?.pairing) }
+                catch { identityError = error; continue }
+                try Task.checkCancellation()
+                try checkAttachment()
+                // Once a card is selected, never replay a PIN or signature on another reader.
+                return try await perform(card)
+            }
+            if let identityError, !unavailable { throw identityError }
+            let next = ContinuousClock.now.advanced(by: .milliseconds(200))
+            try await Task.sleep(until: min(deadline, next), clock: .continuous)
         }
-        throw lastError
+        throw ReaderNotReady()
+    }
+
+    private static func identify(_ connection: CardConnection, reader: String, trust: DeviceTrust,
+                                 serial: UInt?, expected: PairedDevice?) async throws -> PIVCard {
+        let domain = try await SecurityDomainSession.makeSession(connection: connection)
+        let refs = try await domain.getKeyInformation().keys.filter { $0.kid == .scp11b }
+        guard refs.count == 1 else { throw ServiceError("未找到唯一的 SCP11b 设备凭据。") }
+        let bundle = try await domain.getCertificateBundle(for: refs[0])
+        let (key, fingerprint) = try trust.validate(bundle)
+        if let expected, expected.certificate != fingerprint { throw ServiceError("设备证书与配对记录不符。") }
+        let params = try SCP11KeyParams(keyRef: refs[0], pkSdEcka: key)
+        let session = try await PIVSession.makeSession(connection: connection, scpKeyParams: params)
+        let actual = try await session.getSerialNumber()
+        guard serial == nil || serial == actual else { throw ServiceError("设备序列号与目标不符。") }
+        let publicKey = try await slotKey(session)
+        let blob = SSHAgentProtocol.field(SSHAgentProtocol.algorithm) + SSHAgentProtocol.field(publicKey.rawRepresentation)
+        let pairing = PairedDevice(serial: actual, certificate: fingerprint, publicKey: "ssh-ed25519 " + blob.base64EncodedString())
+        guard expected == nil || expected == pairing else { throw ServiceError("设备或 9E 公钥已更改，请重新配对。") }
+        return PIVCard(session: session, identity: CardIdentity(pairing: pairing, sshKey: blob, reader: reader), publicKey: publicKey)
     }
 
     static func slotKey(_ session: PIVSession) async throws -> Curve25519.Signing.PublicKey {

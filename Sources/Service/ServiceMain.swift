@@ -27,13 +27,18 @@ enum ServiceMain {
             }
             if Array(args.dropFirst()) == ["--inspect"] {
                 let devices = try USBMonitor.devices()
-                guard devices.count == 1, let serial = devices.values.first else {
+                guard devices.count == 1, let (entry, serial) = devices.first else {
                     throw ServiceError("请连接一把要检查的 YubiKey。")
                 }
-                let card = try await PIVCard.open(trust: trust, serial: serial == 0 ? nil : serial)
-                await card.connection.close(error: nil)
+                let usb = USBMonitor.shared
+                try usb.watch(entry)
+                defer { usb.clear() }
+                let identity = try await PIVCard.withCard(trust: trust, serial: serial == 0 ? nil : serial,
+                    until: .now.advanced(by: CardConnection.acquisitionTimeout), checkAttachment: {
+                        guard usb.present else { throw ReaderNotReady() }
+                    }) { $0.identity }
                 SigningService.emit(ServiceStatus("inspect", message: "已验证设备证书、SCP11b 通道及 9E 策略。",
-                                                  serial: card.identity.serial, fingerprint: card.fingerprint))
+                                                  serial: identity.pairing.serial, fingerprint: identity.fingerprint))
                 return
             }
             let gitEnabled = args.count == 4 && args.last == "--manage-git"

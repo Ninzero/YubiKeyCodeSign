@@ -17,7 +17,7 @@ final class SigningService {
     private let usb = USBMonitor.shared
     private var pair: PairedDevice?
     private var token = UUID().uuidString
-    private var card: PIVCard?
+    private var identity: CardIdentity?
     private var vault: PINVault?
     private var ciphertext: Data?
     private var server: SSHAgentServer?
@@ -26,8 +26,7 @@ final class SigningService {
     private var suppressPrompt: UInt64?
     private var pinMessage = "等待输入 PIN"
     private var lastStatus: ServiceStatus?
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let hardware = CardAccessQueue()
 
     init(parent: pid_t, trust: DeviceTrust, executable: URL, gitEnabled: Bool) throws {
         self.parent = parent
@@ -56,7 +55,7 @@ final class SigningService {
 
     private func status(_ state: String, _ message: String, prompt: Bool = false) {
         let event = ServiceStatus(state, token: token, message: message, paired: pair != nil,
-                                  serial: card?.identity.serial, fingerprint: card?.fingerprint,
+                                  serial: identity?.pairing.serial, fingerprint: identity?.fingerprint,
                                   sealingKey: state == "pin" ? vault?.publicRepresentation : nil, prompt: prompt,
                                   gitError: gitError)
         guard event != lastStatus else { return }
@@ -84,7 +83,7 @@ final class SigningService {
         } catch { gitError = error.localizedDescription }
     }
 
-    func revoke() {
+    private func endAuthorization() {
         token = UUID().uuidString
         ciphertext = nil
         vault = nil
@@ -92,22 +91,20 @@ final class SigningService {
         server = nil
         updateGit()
         unlink(runtime.appendingPathComponent("active.pub").path)
+    }
+
+    func revoke() {
+        endAuthorization()
         usb.clear()
-        if let old = card { Task { await old.connection.close(error: nil) } }
-        card = nil
+        identity = nil
         nextScan = .now
     }
 
-    // Hardware operations are FIFO. Lock/removal invalidates the token immediately,
-    // including across awaits inside a reconnect, a PIN check or a pending signature.
-    private func acquire() async {
-        if busy { await withCheckedContinuation { waiters.append($0) } }
-        else { busy = true }
-    }
-
-    private func release() {
-        if waiters.isEmpty { busy = false }
-        else { waiters.removeFirst().resume() }
+    private func withCard<T>(token expected: String, serial: UInt?,
+                             until deadline: ContinuousClock.Instant = .now.advanced(by: CardConnection.acquisitionTimeout),
+                             _ operation: @MainActor (PIVCard) async throws -> T) async throws -> T {
+        try await PIVCard.withCard(trust: trust, serial: serial, expected: identity, until: deadline,
+                                   checkAttachment: { try self.requireAttachment(expected) }, perform: operation)
     }
 
     private func requestPIN() throws {
@@ -148,9 +145,8 @@ final class SigningService {
                     pinMessage = "等待输入 PIN"
                 }
             }
-            guard !busy else { return }
-            if let card {
-                if server == nil, card.identity == pair { try requestPIN() }
+            if let identity {
+                if server == nil, identity.pairing == pair { try requestPIN() }
                 return
             }
             guard !devices.isEmpty else { status("absent", "等待插入 YubiKey"); return }
@@ -158,17 +154,21 @@ final class SigningService {
                 status("unavailable", "请暂时只插入要使用的 YubiKey，以确定 USB 连接。")
                 return
             }
-            guard ContinuousClock.now >= nextScan else { return }
-            busy = true
-            defer { release() }
+            guard ContinuousClock.now >= nextScan, hardware.tryAcquire() else { return }
+            defer { hardware.release() }
             try usb.watch(entry)
             let expected = token
             let serial = devices[entry].flatMap { $0 == 0 ? nil : $0 } ?? (devices.count > 1 ? pair?.serial : nil)
-            let found = try await PIVCard.open(trust: trust, serial: serial)
-            do { try requireAttachment(expected) }
-            catch { await found.connection.close(error: nil); return }
-            card = found
-            if found.identity == pair { try requestPIN() }
+            let found: CardIdentity
+            do {
+                found = try await withCard(token: expected, serial: serial) { $0.identity }
+                try requireAttachment(expected)
+            } catch {
+                if expected == token { fail(error) }
+                return
+            }
+            identity = found
+            if found.pairing == pair { try requestPIN() }
             else { status("candidate", "发现可配对的 9E 签名密钥") }
         } catch { fail(error) }
     }
@@ -186,94 +186,90 @@ final class SigningService {
             await scan()
             return
         }
-        guard command.token == token, let card else { return }
+        guard command.token == token, let identity else { return }
         do {
             try requireAttachment(command.token)
             switch command.op {
             case .lock:
                 suppressPrompt = usb.entry
                 pinMessage = "本次签名已锁定。"
-                revoke()
-                status("unavailable", pinMessage)
+                endAuthorization()
+                try requestPIN()
             case .pair:
-                guard server == nil, !busy, card.identity != pair else { return }
+                guard server == nil, identity.pairing != pair, hardware.tryAcquire() else { return }
+                defer { hardware.release() }
+                // The reader was free while the user confirmed the fingerprint.
+                let confirmed = try await withCard(token: command.token, serial: identity.pairing.serial) { $0.identity.pairing }
+                try requireAttachment(command.token)
                 try FileManager.default.createDirectory(at: pairFile.deletingLastPathComponent(),
                                                        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try JSONEncoder().encode(card.identity).write(to: pairFile, options: .atomic)
-                pair = card.identity
+                try JSONEncoder().encode(confirmed).write(to: pairFile, options: .atomic)
+                pair = confirmed
                 suppressPrompt = nil
                 pinMessage = "等待输入 PIN"
                 try requestPIN()
             case .unlock:
-                guard !busy, server == nil, card.identity == pair, let vault, let sealed = command.sealedPIN,
-                      sealed.count <= 512, !sealed.isEmpty else { return }
-                busy = true
-                defer { release() }
-                try await card.checkPINConditions(minimumAttempts: 1)
-                try requireAttachment(command.token)
-                guard USBMonitor.consoleUnlocked else { throw ServiceError("请解锁 Mac 后输入 PIN。") }
-                try await vault.verify(sealed, on: card)
-                try requireAttachment(command.token)
-                let challenge = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
-                _ = try await card.sign(challenge)
+                guard server == nil, identity.pairing == pair, let vault, let sealed = command.sealedPIN,
+                      sealed.count <= 512, !sealed.isEmpty, hardware.tryAcquire() else { return }
+                defer { hardware.release() }
+                try await withCard(token: command.token, serial: identity.pairing.serial) { card in
+                    try await card.checkPINConditions(minimumAttempts: 1)
+                    try self.requireAttachment(command.token)
+                    guard USBMonitor.consoleUnlocked else { throw ServiceError("请解锁 Mac 后输入 PIN。") }
+                    try await vault.verify(sealed, on: card)
+                    try self.requireAttachment(command.token)
+                    let challenge = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+                    _ = try await card.sign(challenge)
+                }
                 try requireAttachment(command.token)
                 let expected = token
                 server = try SSHAgentServer(path: runtime.appendingPathComponent("agent.sock").path) { [weak self] frame in
                     guard let self else { return SSHAgentProtocol.failure }
                     return await self.respond(frame, token: expected)
                 }
-                try Data(card.identity.publicKey.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
+                try Data(identity.pairing.publicKey.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
                 ciphertext = sealed
                 updateGit()
                 status("ready", "YubiKey 可签名")
             case .refresh, .enableGit, .disableGit: break
             }
+        } catch is ReaderNotReady {
+            guard token == command.token else { return }
+            if command.op == .pair { status("candidate", "读卡器暂不可用，请稍后重新配对。") }
+            else {
+                pinMessage = "读卡器暂不可用，请稍后重新输入 PIN。"
+                status("pin", pinMessage)
+            }
         } catch { if token == command.token { fail(error, manual: true) } }
     }
 
     private func respond(_ frame: Data, token expected: String) async -> Data {
-        guard let original = card, server != nil, (try? requireAttachment(expected)) != nil,
-              let request = SSHAgentProtocol.request(frame, key: original.sshKey) else { return SSHAgentProtocol.failure }
+        guard let identity, identity.pairing == pair, server != nil, (try? requireAttachment(expected)) != nil,
+              let request = SSHAgentProtocol.request(frame, key: identity.sshKey) else { return SSHAgentProtocol.failure }
         switch request {
-        case .identities: return SSHAgentProtocol.identity(original.sshKey)
+        case .identities: return SSHAgentProtocol.identity(identity.sshKey)
         case .sign(let message):
-            await acquire()
-            defer { release() }
+            let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
             do {
+                try await hardware.acquire(until: deadline)
+                defer { hardware.release() }
                 try requireAttachment(expected)
-                guard let card, card.identity == pair, server != nil else { throw ServiceError("本次连接已结束。") }
-                let signature: Data
-                do { signature = try await card.sign(message) }
-                catch { signature = try await recover(message, previous: card, token: expected) }
+                let signature = try await withCard(token: expected, serial: identity.pairing.serial, until: deadline) { card in
+                    try await card.signAfterReset(message, checkAttachment: { try self.requireAttachment(expected) }) {
+                        guard let vault = self.vault, let ciphertext = self.ciphertext else { throw ServiceError("本次 PIN 授权已失效。") }
+                        try await vault.verify(ciphertext, on: card)
+                    }
+                }
                 try requireAttachment(expected)
+                status("ready", "YubiKey 可签名")
                 return SSHAgentProtocol.signed(signature)
+            } catch is ReaderNotReady {
+                if token == expected { status("ready", "读卡器暂不可用，本次签名授权仍有效。") }
+                return SSHAgentProtocol.failure
             } catch {
                 if token == expected && !Task.isCancelled { fail(error, manual: true) }
                 return SSHAgentProtocol.failure
             }
-        }
-    }
-
-    private func recover(_ message: Data, previous: PIVCard, token expected: String) async throws -> Data {
-        try requireAttachment(expected)
-        await previous.connection.close(error: nil)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        let fresh: PIVCard
-        while true {
-            try requireAttachment(expected)
-            do {
-                fresh = try await PIVCard.open(trust: trust, serial: previous.identity.serial, expected: previous.identity)
-                break
-            } catch is ReaderNotReady where ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(250))
-            }
-        }
-        do { try requireAttachment(expected) }
-        catch { await fresh.connection.close(error: nil); throw error }
-        card = fresh
-        return try await fresh.signAfterReset(message, checkAttachment: { try self.requireAttachment(expected) }) {
-            guard let vault, let ciphertext else { throw ServiceError("本次 PIN 授权已失效。") }
-            try await vault.verify(ciphertext, on: fresh)
         }
     }
 }
