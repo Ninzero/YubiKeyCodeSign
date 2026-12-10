@@ -241,6 +241,9 @@ private struct SigningMenu: Scene {
             Button(model.loginStatus == .enabled ? "关闭登录时启动" :
                     model.loginStatus == .requiresApproval ? "打开登录项设置…" : "登录时启动") { model.toggleLogin() }
             Divider()
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
+                Text("版本 \(version)")
+            }
             Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
         } label: {
             Image(systemName: model.state == "ready" ? "key.fill" : "key")
