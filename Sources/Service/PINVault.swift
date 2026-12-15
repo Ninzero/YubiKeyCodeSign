@@ -5,6 +5,11 @@ import YubiKit
 
 /// One ephemeral Secure Enclave key per USB attachment/authorization attempt.
 @MainActor struct PINVault {
+    struct Rejected: LocalizedError {
+        let remaining: Int
+        var errorDescription: String? { remaining > 0 ? "PIN 错误，剩余 \(remaining) 次。" : "PIV PIN 已锁定。" }
+    }
+
     private let key: SecKey
     let publicRepresentation: Data
 
@@ -39,8 +44,8 @@ import YubiKit
     func verify(_ ciphertext: Data, on card: PIVCard) async throws {
         switch try await card.session.verifyPin(pinForSDK(ciphertext)) {
         case .success: return
-        case .fail(let remaining): throw ServiceError("PIN 错误，剩余 \(remaining) 次。")
-        case .pinLocked: throw ServiceError("PIV PIN 已锁定。")
+        case .fail(let remaining): throw Rejected(remaining: Int(remaining))
+        case .pinLocked: throw Rejected(remaining: 0)
         }
     }
 }

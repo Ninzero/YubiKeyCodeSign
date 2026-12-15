@@ -11,6 +11,7 @@ enum SSHAgentProtocol {
     }
 
     static func field(_ bytes: Data) -> Data { length(bytes.count) + bytes }
+    static func ed25519(_ raw: Data) -> Data { field(algorithm) + field(raw) }
 
     struct Reader {
         var bytes: Data
@@ -35,13 +36,17 @@ enum SSHAgentProtocol {
         case sign(Data)
     }
 
-    static func request(_ frame: Data, key: Data) -> Request? {
-        if frame == Data([11]) { return .identities }
+    static func signMessage(_ frame: Data, key: Data) -> Data? {
         guard frame.first == 13 else { return nil }
         var request = Reader(bytes: frame.dropFirst())
         guard request.field() == key, let message = request.field(),
-              request.word() == 0, request.bytes.isEmpty,
-              message.starts(with: Data("SSHSIG".utf8)) else { return nil }
+              request.word() == 0, request.bytes.isEmpty else { return nil }
+        return message
+    }
+
+    static func request(_ frame: Data, key: Data) -> Request? {
+        if frame == Data([11]) { return .identities }
+        guard let message = signMessage(frame, key: key), message.starts(with: Data("SSHSIG".utf8)) else { return nil }
         var payload = Reader(bytes: message.dropFirst(6))
         guard payload.field() == Data("git".utf8), payload.field() == Data(),
               let hash = payload.field(), let digest = payload.field(), payload.bytes.isEmpty,
@@ -50,8 +55,8 @@ enum SSHAgentProtocol {
         return .sign(message)
     }
 
-    static func identity(_ key: Data) -> Data {
-        Data([12]) + length(1) + field(key) + field(Data("YubiKey PIV 9E".utf8))
+    static func identity(_ key: Data, comment: String = "YubiKey PIV 9E") -> Data {
+        Data([12]) + length(1) + field(key) + field(Data(comment.utf8))
     }
 
     static func signed(_ signature: Data) -> Data {

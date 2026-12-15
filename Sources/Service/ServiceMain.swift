@@ -9,6 +9,13 @@ enum ServiceMain {
     @MainActor static func main() async {
         signal(SIGPIPE, SIG_IGN)
         umask(0o077)
+        let args = CommandLine.arguments
+        if args.dropFirst().first == "--login-ready" {
+            guard args.count == 4, LoginAgent.ready(in: SigningHistory.runtime, fingerprint: args[2], route: args[3]) else {
+                exit(1)
+            }
+            return
+        }
         var limit = rlimit(rlim_cur: 0, rlim_max: 0)
         guard setrlimit(RLIMIT_CORE, &limit) == 0 else { exit(1) }
         Logs.configure(logLevel: .critical)
@@ -16,7 +23,6 @@ enum ServiceMain {
             let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.resolvingSymlinksInPath()
             let resources = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
             let trust = try DeviceTrust(resources: resources)
-            let args = CommandLine.arguments
             guard let task = SecTaskCreateFromSelf(nil),
                   SecTaskCopyValueForEntitlement(task, "com.apple.security.smartcard" as CFString, nil) as? Bool == true else {
                 throw ServiceError("签名服务缺少 macOS 智能卡访问权限，请使用完整安装包。")
@@ -61,7 +67,7 @@ enum ServiceMain {
                     // Keep reading lock/EOF while a previous smart-card operation is suspended.
                     Task { await service.control(command) }
                 } else {
-                    guard frame.count < 2048 else { throw ServiceError("控制消息过长。") }
+                    guard frame.count < Control.maxFrame else { throw ServiceError("控制消息过长。") }
                     frame.append(byte)
                 }
             }
