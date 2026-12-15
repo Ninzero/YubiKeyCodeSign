@@ -11,12 +11,12 @@ final class PINPanel: NSObject, NSWindowDelegate {
     private let sealingKey: SecKey
     private let submitPIN: (Data) -> Void
 
-    init(token: String, serial: Int, sealingKey: SecKey, submit: @escaping (Data) -> Void) {
+    init(token: String, serial: Int, sealingKey: SecKey, sshEnabled: Bool = false, submit: @escaping (Data) -> Void) {
         self.token = token
         self.sealingKey = sealingKey
         self.submitPIN = submit
         super.init()
-        panel.title = "YubiKey 签名授权"
+        panel.title = sshEnabled ? "YubiKey 签名和 SSH 登录授权" : "YubiKey 签名授权"
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]

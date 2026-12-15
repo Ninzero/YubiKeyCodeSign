@@ -4,17 +4,26 @@ import ServiceManagement
 import SwiftUI
 
 @MainActor
-final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
-    @Published var state = "starting"
-    @Published var message = "正在连接签名服务"
-    @Published var serial = 0
-    @Published var fingerprint = ""
-    @Published var paired = false
-    @Published var loginStatus = SMAppService.mainApp.status
+final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
+    @Published private(set) var status = ServiceStatus("starting", message: "正在连接服务") {
+        didSet {
+            if sshStatus?.editor?.session != oldValue.login?.editor?.session || state != "ready" { closeHostEditor() }
+            hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
+        }
+    }
+    var state: String { status.state }
+    var sshStatus: LoginStatus? { status.login }
+    private var token: String { status.token }
+    private var serial: Int { Int(status.serial ?? 0) }
+    @Published private(set) var loginStatus = SMAppService.mainApp.status
     @Published private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
-    @Published private(set) var gitError: String?
+    @Published private(set) var sshSettings: LoginSettings = {
+        guard let data = UserDefaults.standard.data(forKey: "sshLoginSettings"),
+              let settings = try? JSONDecoder().decode(LoginSettings.self, from: data) else { return LoginSettings() }
+        return settings
+    }()
+    private var hostEditor: NSWindow?
     private var sealingKey: SecKey?
-    private var token = ""
     private var process: Process?
     private var control: FileHandle?
     private var pinPanel: PINPanel?
@@ -32,8 +41,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
         guard process == nil else { return }
         guard let executable = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("yksign-agent"),
               FileManager.default.isExecutableFile(atPath: executable.path) else {
-            state = "error"
-            message = "应用内的签名服务不完整，请从安装映像重新复制应用。"
+            status = ServiceStatus("error", message: "应用内的签名服务不完整，请从安装映像重新复制应用。")
             return
         }
         let task = Process()
@@ -46,12 +54,13 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
         task.standardError = FileHandle.nullDevice
         do { try task.run() }
         catch {
-            state = "error"
-            message = "启动签名服务失败：\(error.localizedDescription)"
+            status = ServiceStatus("error", message: "启动签名服务失败：\(error.localizedDescription)")
             return
         }
+        status = ServiceStatus("starting", message: "正在连接服务")
         process = task
         control = input.fileHandleForWriting
+        if sshSettings.enabled { send(.configureLogin) }
         errorOutput = ""
         Task { [weak self] in
             do {
@@ -65,8 +74,8 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
             self.closePanel()
             self.process = nil
             self.control = nil
-            self.state = "error"
-            self.message = self.errorOutput.isEmpty ? "签名服务已退出，可重新启动" : self.errorOutput
+            self.status = ServiceStatus("error", message: self.errorOutput.isEmpty ? "签名服务已退出" : self.errorOutput,
+                                        gitError: self.status.gitError)
             let cleaned = self.cleanAbandonedSession(reportError: self.quitting)
             if self.quitting {
                 self.quitting = false
@@ -78,21 +87,22 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
     private func update(_ line: String) {
         guard let event = try? JSONDecoder().decode(ServiceStatus.self, from: Data(line.utf8)) else { return }
         if token != event.token || event.state != "pin" { closePanel() }
-        state = event.state
-        token = event.token
-        paired = event.paired
-        serial = Int(event.serial ?? 0)
-        fingerprint = event.fingerprint ?? ""
-        message = event.message
-        gitError = event.gitError
+        status = event
         sealingKey = event.sealingKey.flatMap { try? PINEnvelope.publicKey($0) }
-        if state == "error" { errorOutput = message }
+        if state == "error" { errorOutput = event.message }
         if state == "pin" && event.prompt { askForPIN() }
     }
 
-    func send(_ operation: Control.Operation, sealedPIN: Data? = nil) {
+    func send(_ operation: Control.Operation, sealedPIN: Data? = nil, loginFingerprint: String? = nil,
+              loginHostEdit: LoginHostEdit? = nil) {
+        if operation == .lock { closeHostEditor() }
+        let command = Control(operation, token: token, sealedPIN: sealedPIN,
+                              loginSettings: operation == .configureLogin ? sshSettings : nil,
+                              loginFingerprint: loginFingerprint, loginHostEdit: loginHostEdit)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
         guard let control,
-              var message = try? JSONEncoder().encode(Control(operation, token: token, sealedPIN: sealedPIN)) else { return }
+              var message = try? encoder.encode(command) else { return }
         message.append(10)
         let frame = message
         writer.async { try? control.write(contentsOf: frame) }
@@ -108,7 +118,8 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
         if let panel = pinPanel, panel.token == token { panel.show(); return }
         closePanel()
         let expected = token
-        pinPanel = PINPanel(token: expected, serial: serial, sealingKey: sealingKey) { [weak self] ciphertext in
+        pinPanel = PINPanel(token: expected, serial: serial, sealingKey: sealingKey,
+                            sshEnabled: sshSettings.enabled) { [weak self] ciphertext in
             guard let self, self.token == expected, self.state == "pin" else { return }
             self.send(.unlock, sealedPIN: ciphertext)
         }
@@ -116,10 +127,10 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func pair() {
-        guard state == "candidate" else { return }
+        guard state == "candidate", let fingerprint = status.fingerprint else { return }
         let expected = token
         let alert = NSAlert()
-        alert.messageText = paired ? "替换已配对的签名密钥？" : "配对此 YubiKey？"
+        alert.messageText = status.paired ? "替换已配对的签名密钥？" : "配对此 YubiKey？"
         alert.informativeText = "序列号 \(serial)\n9E 公钥指纹\n\(fingerprint)"
         alert.addButton(withTitle: "配对")
         alert.addButton(withTitle: "取消")
@@ -134,10 +145,76 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
         send(managesGit ? .enableGit : .disableGit)
     }
 
+    func setSSH(_ settings: LoginSettings) {
+        guard settings != sshSettings,
+              let data = try? JSONEncoder().encode(settings) else { return }
+        closeHostEditor()
+        sshSettings = settings
+        UserDefaults.standard.set(data, forKey: "sshLoginSettings")
+        send(.configureLogin)
+        if pinPanel != nil {
+            closePanel()
+            askForPIN()
+        }
+    }
+
+    var canEditSSHHosts: Bool {
+        state == "ready" && sshSettings.enabled && sshStatus?.paired == true && sshStatus?.editor != nil
+    }
+
+    private func closeHostEditor() {
+        hostEditor?.close()
+        hostEditor = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === hostEditor { hostEditor = nil }
+    }
+
+    func editSSHHosts() {
+        guard canEditSSHHosts, let edit = sshStatus?.editor else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = hostEditor, window.isVisible { window.makeKeyAndOrderFront(nil); return }
+        let editor = SSHHostEditor(text: edit.text, model: self) { [weak self] text in
+            guard let self, self.canEditSSHHosts, self.sshStatus?.editor?.session == edit.session,
+                  self.sshStatus?.savingHosts != true else { return }
+            if let text {
+                self.send(.setLoginHosts, loginHostEdit: LoginHostEdit(session: edit.session, text: text))
+            } else { self.closeHostEditor() }
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
+        window.title = "SSH 服务器白名单"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        hostEditor = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func pairSSH() {
+        guard let fingerprint = sshStatus?.fingerprint else { return }
+        let expected = token
+        let alert = NSAlert()
+        alert.messageText = "允许此 9A 密钥用于 SSH 登录？"
+        alert.informativeText = """
+        YubiKey \(serial) · 9A
+        \(fingerprint)
+
+        配对会替换之前的登录密钥记录。请在“服务器白名单”中登记域名或 SSH 别名。解锁后，系统 SSH 可为这些主机请求登录签名，无需再次确认。更换 9A 后需重新核对白名单。
+        """
+        alert.addButton(withTitle: "配对")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn, expected == token, sshStatus?.fingerprint == fingerprint {
+            send(.pairLogin, loginFingerprint: fingerprint)
+        }
+    }
+
     func showSigningHistory() {
         let events = SigningHistory.recent(in: SigningHistory.runtime).reversed()
         let alert = NSAlert()
-        alert.messageText = "最近签名记录"
+        alert.messageText = "最近 Git 签名记录"
         if events.isEmpty {
             alert.informativeText = "暂无可读取的签名记录。使用此版本的 Helper 提交后可在这里查看。"
         } else {
@@ -175,7 +252,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
             _ = try GitSigningConfiguration().recoverIfAbandoned()
             return true
         } catch {
-            gitError = error.localizedDescription
+            status.gitError = error.localizedDescription
             if reportError {
                 let alert = NSAlert(error: error)
                 alert.messageText = "Git 签名配置清理失败"
@@ -187,6 +264,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         closePanel()
+        closeHostEditor()
         guard !quitting else { return .terminateLater }
         guard process != nil else { return cleanAbandonedSession(reportError: true) ? .terminateNow : .terminateCancel }
         quitting = true
@@ -216,35 +294,8 @@ private struct SigningMenu: Scene {
 
     var body: some Scene {
         MenuBarExtra {
-            Text(model.message)
-            if let error = model.gitError {
-                Text(error)
-                if model.state != "error" {
-                    Button("重试 Git 配置") { model.send(model.managesGit ? .enableGit : .disableGit) }
-                }
-            }
-            if model.serial != 0 { Text("YubiKey \(String(model.serial)) · PIV 9E") }
-            if !model.fingerprint.isEmpty {
-                Button("复制 9E 公钥指纹") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.fingerprint, forType: .string)
-                }
-            }
-            if model.state == "candidate" { Button("配对此钥匙…") { model.pair() } }
-            if model.state == "pin" { Button("输入 PIV PIN…") { model.askForPIN() } }
-            if model.state == "ready" { Button("锁定签名") { model.send(.lock) } }
-            if model.state == "unavailable" { Button("重新检查钥匙") { model.send(.refresh) } }
-            if model.state == "error" { Button("重新启动签名服务") { model.start() } }
-            Divider()
-            Button("最近签名记录…") { model.showSigningHistory() }
-            Toggle("解锁时接管 Git SSH 签名程序", isOn: Binding(get: { model.managesGit }, set: { enabled in model.setManagesGit(enabled) }))
-            Button(model.loginStatus == .enabled ? "关闭登录时启动" :
-                    model.loginStatus == .requiresApproval ? "打开登录项设置…" : "登录时启动") { model.toggleLogin() }
-            Divider()
-            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
-                Text("版本 \(version)")
-            }
-            Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            SigningMenuContent(model: model)
+                .labelStyle(.titleAndIcon)
         } label: {
             Image(systemName: model.state == "ready" ? "key.fill" : "key")
                 .accessibilityLabel("YubiKeyCodeSign")
