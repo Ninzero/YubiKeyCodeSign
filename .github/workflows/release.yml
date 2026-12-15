@@ -15,8 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           lfs: true
           persist-credentials: false
+
+      - name: Check that main contains the tagged commit
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Merge the tagged commit into main before publishing $GITHUB_REF_NAME."
+            exit 1
+          fi
 
       - name: Set app version
         run: |
