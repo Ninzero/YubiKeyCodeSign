@@ -1,7 +1,6 @@
 import AppKit
 import ServiceManagement
 import SigningShared
-import SwiftUI
 
 extension ServiceStatus {
     var deviceTitle: String {
@@ -71,125 +70,157 @@ func copyToClipboard(_ text: String) {
     NSPasteboard.general.setString(text, forType: .string)
 }
 
-struct SlotOptions: View {
-    @ObservedObject var model: SigningModel
-    let slot: KeySlot
+@MainActor
+final class SigningMenu: NSObject, NSMenuDelegate {
+    unowned let model: SigningModel
+    let menu = NSMenu()
+    private let device = NSMenuItem()
+    private let deviceAction = NSMenuItem()
+    private let git = NSMenuItem()
+    private let ssh = NSMenuItem()
+    private let settings = NSMenuItem()
 
-    var body: some View {
-        let status = model.status[slot]
+    init(model: SigningModel) {
+        self.model = model
+        super.init()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        device.isEnabled = false
+        settings.title = "通用设置"
+        settings.setSymbol("gearshape")
+        for item in [git, ssh, settings] {
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            submenu.delegate = self
+            item.submenu = submenu
+        }
+        let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        quit.setSymbol("power")
+        menu.items = [device, deviceAction, .separator(), git, ssh, .separator(), settings, quit]
+        refresh()
+    }
+
+    func refresh() {
+        let status = model.status
+        let error = ["unavailable", "error"].contains(status.state)
+        device.setStatus(status.deviceTitle, status.message,
+                         symbol: error ? "exclamationmark.triangle" : "key", attention: error)
+        git.setStatus("Git 签名", status.gitSummary(enabled: model.managesGit), symbol: "arrow.triangle.branch",
+                      attention: status.gitError != nil || (model.managesGit && status.needsAttention(.git)))
+        ssh.setStatus("SSH 登录", status.sshSummary(enabled: model.sshSettings.enabled), symbol: "terminal",
+                      attention: model.sshSettings.enabled && status.needsAttention(.login))
+
+        // Inserting or removing a row under the pointer moves every native item below it.
+        // Defer visibility changes until the next opening, disabling obsolete actions now.
+        let tracking = device.view?.window != nil
+        if tracking && deviceAction.isHidden { return }
+        switch status.state {
+        case "candidate": setDeviceAction("配对此钥匙…", "link") { $0.pair() }
+        case "pin": setDeviceAction("输入 PIV PIN 解锁…", "lock.open") { $0.askForPIN() }
+        case "ready": setDeviceAction("锁定本次授权", "lock") { $0.send(.lock) }
+        case "unavailable": setDeviceAction("重新检查钥匙", "arrow.clockwise") { $0.send(.refresh) }
+        case "error": setDeviceAction("重新启动签名服务", "arrow.clockwise") { $0.start() }
+        default:
+            if tracking { deviceAction.isEnabled = false }
+            else { deviceAction.isHidden = true }
+        }
+    }
+
+    private func setDeviceAction(_ title: String, _ symbol: String, _ action: @escaping (SigningModel) -> Void) {
+        deviceAction.isEnabled = true
+        guard deviceAction.title != title || deviceAction.isHidden else { return }
+        deviceAction.isHidden = false
+        deviceAction.title = title
+        deviceAction.setSymbol(symbol)
+        deviceAction.target = self
+        deviceAction.action = #selector(invoke)
+        deviceAction.representedObject = action
+    }
+
+    // Keep the parent items stable during tracking. Populate each submenu from
+    // current service state only when AppKit requests its contents.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === self.menu { refresh() }
+        if menu === git.submenu { menu.items = gitOptions() }
+        if menu === ssh.submenu { menu.items = sshOptions() }
+        if menu === settings.submenu { menu.items = generalOptions() }
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        guard menu === self.menu else { return }
+        for parent in [git, ssh] {
+            (parent.view as? StatusMenuRow)?.setHighlighted(parent === item)
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        // Older systems do not send a final willHighlight(nil) for the root menu.
+        self.menu(menu, willHighlight: nil)
+    }
+
+    @objc private func invoke(_ sender: NSMenuItem) {
+        let action = sender.representedObject as? (SigningModel) -> Void
+        action?(model)
+    }
+
+    func command(_ title: String, checked: Bool = false, enabled: Bool = true,
+                 _ action: @escaping (SigningModel) -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(invoke), keyEquivalent: "")
+        item.target = self
+        item.representedObject = action
+        item.state = checked ? .on : .off
+        item.isEnabled = enabled
+        return item
+    }
+
+    func note(_ text: String) -> NSMenuItem {
+        let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private func generalOptions() -> [NSMenuItem] {
+        let needsApproval = model.loginStatus == .requiresApproval
+        var items = [command(needsApproval ? "打开登录项设置…" : "登录时启动",
+                             checked: model.loginStatus == .enabled) { $0.toggleLogin() }]
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
+            items += [.separator(), note("YubiKeyCodeSign \(version)")]
+        }
+        return items
+    }
+
+    func slotOptions(_ slot: KeySlot) -> [NSMenuItem] {
         let name = slot.rawValue
-        if model.state != "ready" {
-            Text("解锁后可检查 \(name) 密钥")
-        } else {
-            switch status {
-            case nil, .checking:
-                Text("正在检查 \(name) 密钥")
-            case .unpaired:
-                Button(slot == .git ? "配对 9E 签名密钥…" : "配对 9A 登录密钥…") { model.pairKey(slot) }
-            case .keyError(let error), .failed(let error):
-                Text(error)
-            case .paired: EmptyView()
-            }
-            if let key = status?.publicKey, let fingerprint = status?.fingerprint {
-                Button("复制 \(name) 公钥") { copyToClipboard(key) }
-                Button("复制 \(name) 公钥指纹") { copyToClipboard(fingerprint) }
-            }
-            if let status, status != .checking {
-                Button("重新检查 \(name)") { model.send(.refreshKey, slot: slot) }
-            }
+        guard model.state == "ready" else { return [note("解锁后可检查 \(name) 密钥")] }
+        let status = model.status[slot]
+        var items: [NSMenuItem] = []
+        switch status {
+        case nil, .checking: return [note("正在检查 \(name) 密钥")]
+        case .unpaired:
+            items.append(command(slot == .git ? "配对 9E 签名密钥…" : "配对 9A 登录密钥…") { $0.pairKey(slot) })
+        case .keyError(let error), .failed(let error): items.append(note(error))
+        case .paired: break
         }
-    }
-}
-
-struct SigningMenuContent: View {
-    @ObservedObject var model: SigningModel
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let deviceError = ["unavailable", "error"].contains(model.state)
-        statusLabel(model.status.deviceTitle, model.status.message,
-                    symbol: deviceError ? "exclamationmark.triangle" : "key", attention: deviceError)
-        deviceAction
-        Divider()
-        Menu {
-            gitOptions
-        } label: {
-            statusLabel("Git 签名", model.status.gitSummary(enabled: model.managesGit),
-                        symbol: "arrow.triangle.branch",
-                        attention: model.status.gitError != nil || (model.managesGit && model.status.needsAttention(.git)))
+        if let key = status?.publicKey, let fingerprint = status?.fingerprint {
+            items.append(command("复制 \(name) 公钥") { _ in copyToClipboard(key) })
+            items.append(command("复制 \(name) 公钥指纹") { _ in copyToClipboard(fingerprint) })
         }
-        Menu {
-            SSHLoginMenu(model: model)
-        } label: {
-            statusLabel("SSH 登录", model.status.sshSummary(enabled: model.sshSettings.enabled),
-                        symbol: "terminal", attention: model.sshSettings.enabled && model.status.needsAttention(.login))
-        }
-        Divider()
-        Menu {
-            if model.loginStatus == .requiresApproval {
-                Button("打开登录项设置…") { model.toggleLogin() }
-            } else {
-                Toggle("登录时启动", isOn: Binding(get: { model.loginStatus == .enabled }, set: { _ in model.toggleLogin() }))
-            }
-            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
-                Divider()
-                Text("YubiKeyCodeSign \(version)")
-            }
-        } label: {
-            Label("通用设置", systemImage: "gearshape")
-        }
-        Button { NSApp.terminate(nil) } label: { Label("退出", systemImage: "power") }
-            .keyboardShortcut("q")
+        items.append(command("重新检查 \(name)") { $0.send(.refreshKey, slot: slot) })
+        return items
     }
 
-    // Native menu items flatten HStacks. Keep the status in the same attributed
-    // title and expand only the space between columns using the menu font.
-    private func statusLabel(_ title: String, _ value: String, symbol: String, attention: Bool) -> some View {
-        let font = NSFont.menuFont(ofSize: 0)
-        let width = ("\(title) \(value)" as NSString).size(withAttributes: [.font: font]).width
-        let space = Text(" ").kerning(max(font.pointSize, 15 * font.pointSize - width))
-        // AppKit dims the non-interactive device row a second time.
-        let warning = colorScheme == .dark ? Color(red: 1, green: 0.74, blue: 0.49) : Color(red: 0.55, green: 0.23, blue: 0)
-        let detail = Text(verbatim: value).foregroundColor(attention ? warning : .secondary)
-        return Label {
-            Text("\(title)\(space)\(detail)")
-        } icon: {
-            Image(systemName: symbol)
-        }
-    }
-
-    @ViewBuilder private var deviceAction: some View {
-        switch model.state {
-        case "candidate":
-            Button { model.pair() } label: { Label("配对此钥匙…", systemImage: "link") }
-        case "pin":
-            Button { model.askForPIN() } label: { Label("输入 PIV PIN 解锁…", systemImage: "lock.open") }
-        case "ready":
-            Button { model.send(.lock) } label: { Label("锁定本次授权", systemImage: "lock") }
-        case "unavailable":
-            Button { model.send(.refresh) } label: { Label("重新检查钥匙", systemImage: "arrow.clockwise") }
-        case "error":
-            Button { model.start() } label: { Label("重新启动签名服务", systemImage: "arrow.clockwise") }
-        default: EmptyView()
-        }
-    }
-
-    @ViewBuilder private var gitOptions: some View {
-        Toggle("解锁时接管 Git 签名", isOn: Binding(get: { model.managesGit }, set: { model.setManagesGit($0) }))
-        Divider()
-        if model.managesGit {
-            SlotOptions(model: model, slot: .git)
-        } else {
-            Text("开启后可配置 Git 签名")
-        }
+    private func gitOptions() -> [NSMenuItem] {
+        var items = [command("解锁时接管 Git 签名", checked: model.managesGit) { $0.setManagesGit(!$0.managesGit) },
+                     NSMenuItem.separator()]
+        items += model.managesGit ? slotOptions(.git) : [note("开启后可配置 Git 签名")]
         if let error = model.status.gitError {
-            Divider()
-            Text(error)
+            items += [.separator(), note(error)]
             if model.state != "error" {
-                Button("重试 Git 配置") { model.send(model.managesGit ? .enableGit : .disableGit) }
+                items.append(command("重试 Git 配置") { $0.send($0.managesGit ? .enableGit : .disableGit) })
             }
         }
-        Divider()
-        Button("最近 Git 签名记录…") { model.showSigningHistory() }
+        items += [.separator(), command("最近 Git 签名记录…") { $0.showSigningHistory() }]
+        return items
     }
 }

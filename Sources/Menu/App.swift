@@ -9,20 +9,24 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         didSet {
             if sshStatus?.editor?.session != oldValue.login?.editor?.session || state != "ready" { closeHostEditor() }
             hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
+            if state != oldValue.state { updateStatusIcon() }
+            signingMenu.refresh()
         }
     }
     var state: String { status.state }
     var sshStatus: LoginStatus? { status.login }
     private var token: String { status.token }
     private var serial: Int { Int(status.serial ?? 0) }
-    @Published private(set) var loginStatus = SMAppService.mainApp.status
-    @Published private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
+    private(set) var loginStatus = SMAppService.mainApp.status
+    private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
     @Published private(set) var sshSettings: LoginSettings = {
         guard let data = UserDefaults.standard.data(forKey: "sshLoginSettings"),
               let settings = try? JSONDecoder().decode(LoginSettings.self, from: data) else { return LoginSettings() }
         return settings
     }()
     private var hostEditor: NSWindow?
+    private var statusItem: NSStatusItem?
+    private(set) lazy var signingMenu = SigningMenu(model: self)
     private var sealingKey: SecKey?
     private var process: Process?
     private var control: FileHandle?
@@ -31,10 +35,19 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     private var quitting = false
     private let writer = DispatchQueue(label: "YubiKeyCodeSign.control")
 
-    override init() {
-        super.init()
+    func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.behavior = .terminationOnRemoval
+        item.menu = signingMenu.menu
+        statusItem = item
+        updateStatusIcon()
         start()
+    }
+
+    private func updateStatusIcon() {
+        statusItem?.button?.image = NSImage(systemSymbolName: state == "ready" ? "key.fill" : "key",
+                                           accessibilityDescription: "YubiKeyCodeSign")
     }
 
     func start() {
@@ -84,7 +97,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         }
     }
 
-    private func update(_ line: String) {
+    func update(_ line: String) {
         guard let event = try? JSONDecoder().decode(ServiceStatus.self, from: Data(line.utf8)) else { return }
         if token != event.token || event.state != "pin" { closePanel() }
         status = event
@@ -146,6 +159,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     func setManagesGit(_ enabled: Bool) {
         guard managesGit != enabled else { return }
         managesGit = enabled
+        signingMenu.refresh()
         UserDefaults.standard.set(managesGit, forKey: "manageGitSigning")
         send(managesGit ? .enableGit : .disableGit)
     }
@@ -155,6 +169,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
               let data = try? JSONEncoder().encode(settings) else { return }
         closeHostEditor()
         sshSettings = settings
+        signingMenu.refresh()
         UserDefaults.standard.set(data, forKey: "sshLoginSettings")
         send(.configureLogin)
     }
@@ -289,21 +304,8 @@ struct YubiKeyCodeSignApp: App {
     @NSApplicationDelegateAdaptor(SigningModel.self) private var model
 
     var body: some Scene {
-        SigningMenu(model: model)
-    }
-}
-
-private struct SigningMenu: Scene {
-    // Observe the delegate so both the menu items and the status icon refresh.
-    @ObservedObject var model: SigningModel
-
-    var body: some Scene {
-        MenuBarExtra {
-            SigningMenuContent(model: model)
-                .labelStyle(.titleAndIcon)
-        } label: {
-            Image(systemName: model.state == "ready" ? "key.fill" : "key")
-                .accessibilityLabel("YubiKeyCodeSign")
-        }
+        // Keep SwiftUI's standard edit commands for the host editor.
+        Settings { EmptyView() }
+            .commands { CommandGroup(replacing: .appSettings) {} }
     }
 }

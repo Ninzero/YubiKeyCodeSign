@@ -2,56 +2,45 @@ import AppKit
 import SigningShared
 import SwiftUI
 
-struct SSHLoginMenu: View {
-    @ObservedObject var model: SigningModel
-
-    private func setting(_ path: WritableKeyPath<LoginSettings, Bool>) -> Binding<Bool> {
-        Binding(get: { model.sshSettings[keyPath: path] }, set: { enabled in
-            var settings = model.sshSettings
-            settings[keyPath: path] = enabled
-            model.setSSH(settings)
-        })
-    }
-
-    var body: some View {
-        Toggle("解锁时接管 SSH 登录", isOn: setting(\.enabled))
-        Divider()
-        if model.sshSettings.enabled {
-            if let status = model.sshStatus {
-                guidance(status.phase)
-                Button("本次 SSH 签名记录…") { history() }
-                if status.phase != .noHosts {
-                    Button("服务器白名单…") { model.editSSHHosts() }
-                        .disabled(!model.canEditSSHHosts)
-                }
+extension SigningMenu {
+    func sshOptions() -> [NSMenuItem] {
+        let settings = model.sshSettings
+        var items = [command("解锁时接管 SSH 登录", checked: settings.enabled) { model in
+            var next = model.sshSettings
+            next.enabled.toggle()
+            model.setSSH(next)
+        }, NSMenuItem.separator()]
+        guard settings.enabled else { return items + [note("开启后可配置 SSH 登录")] }
+        if let status = model.sshStatus {
+            switch status.phase {
+            case .noHosts:
+                items += [command("添加白名单主机…", enabled: model.canEditSSHHosts) { $0.editSSHHosts() }, .separator()]
+            case .confirmHosts:
+                items += [note("请核对旧版服务器白名单并保存"), .separator()]
+            case .paused:
+                items += [note("锁屏期间暂停 SSH 登录"), .separator()]
+            case .failed(let error):
+                items += [note(error), .separator()]
+            case .ready: break
             }
-            Toggle("锁屏时允许 SSH 登录", isOn: setting(\.allowLocked))
-            Divider()
-            SlotOptions(model: model, slot: .login)
-            Button("复制 SSH 配置") { copyToClipboard(LoginHostList.include) }
-        } else {
-            Text("开启后可配置 SSH 登录")
+            items.append(command("本次 SSH 签名记录…") { $0.showSSHHistory() })
+            if status.phase != .noHosts {
+                items.append(command("服务器白名单…", enabled: model.canEditSSHHosts) { $0.editSSHHosts() })
+            }
         }
+        items.append(command("锁屏时允许 SSH 登录", checked: settings.allowLocked) { model in
+            var next = model.sshSettings
+            next.allowLocked.toggle()
+            model.setSSH(next)
+        })
+        items.append(.separator())
+        items += slotOptions(.login)
+        items.append(command("复制 SSH 配置") { _ in copyToClipboard(LoginHostList.include) })
+        return items
     }
+}
 
-    @ViewBuilder private func guidance(_ phase: LoginStatus.Phase) -> some View {
-        switch phase {
-        case .noHosts:
-            Button("添加白名单主机…") { model.editSSHHosts() }.disabled(!model.canEditSSHHosts)
-            Divider()
-        case .confirmHosts:
-            Text("请核对旧版服务器白名单并保存")
-            Divider()
-        case .paused:
-            Text("锁屏期间暂停 SSH 登录")
-            Divider()
-        case .failed(let error):
-            Text(error)
-            Divider()
-        case .ready: EmptyView()
-        }
-    }
-
+extension SigningModel {
     private func textArea(_ alert: NSAlert, content: String) -> NSTextView {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 185))
         scroll.hasVerticalScroller = true
@@ -68,11 +57,11 @@ struct SSHLoginMenu: View {
         return text
     }
 
-    private func history() {
+    fileprivate func showSSHHistory() {
         let alert = NSAlert()
         alert.messageText = "本次 SSH 签名记录"
         alert.informativeText = "最多显示 20 条 9A 签名请求，含远程用户名和 SSH 主机名。签名成功后，服务器仍需完成认证。"
-        let events = model.sshStatus?.recent ?? []
+        let events = sshStatus?.recent ?? []
         _ = textArea(alert, content: events.isEmpty ? "暂无记录" : events.joined(separator: "\n\n"))
         alert.addButton(withTitle: "关闭")
         NSApp.activate(ignoringOtherApps: true)
@@ -81,7 +70,9 @@ struct SSHLoginMenu: View {
 }
 
 struct SSHHostEditor: View {
-    @State var text: String
+    // Use the property wrapper even on SDKs whose command-line tools omit the State macro plugin.
+    typealias TextState = State<String>
+    @TextState var text: String
     @ObservedObject var model: SigningModel
     let finish: (String?) -> Void
 
