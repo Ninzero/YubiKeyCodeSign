@@ -17,27 +17,18 @@ struct SSHLoginMenu: View {
         Toggle("解锁时接管 SSH 登录", isOn: setting(\.enabled))
         Divider()
         if model.sshSettings.enabled {
-            let status = model.sshStatus
-            let phase = model.status.loginPhase
-            guidance(phase)
-            if status?.paired == true {
+            if let status = model.sshStatus {
+                guidance(status.phase)
                 Button("本次 SSH 签名记录…") { history() }
-            }
-            if phase != .noHosts {
-                Button("服务器白名单…") { model.editSSHHosts() }
-                    .disabled(!model.canEditSSHHosts)
+                if status.phase != .noHosts {
+                    Button("服务器白名单…") { model.editSSHHosts() }
+                        .disabled(!model.canEditSSHHosts)
+                }
             }
             Toggle("锁屏时允许 SSH 登录", isOn: setting(\.allowLocked))
             Divider()
-            if let key = status?.publicKey, let fingerprint = status?.fingerprint {
-                Button("复制 9A 公钥") { copyToClipboard(key) }
-                Button("复制 9A 公钥指纹") { copyToClipboard(fingerprint) }
-            }
+            SlotOptions(model: model, slot: .login)
             Button("复制 SSH 配置") { copyToClipboard(LoginHostList.include) }
-            if model.state == "ready", phase != .checking, !phase.needsRetry {
-                Divider()
-                Button("重新检查 9A") { model.send(.refreshLogin) }
-            }
         } else {
             Text("开启后可配置 SSH 登录")
         }
@@ -45,15 +36,6 @@ struct SSHLoginMenu: View {
 
     @ViewBuilder private func guidance(_ phase: LoginStatus.Phase) -> some View {
         switch phase {
-        case .waiting:
-            Text(model.state == "keyUnavailable" ? "需先验证 9E，尚未检查 9A" : "解锁并配对 9A 后可编辑白名单")
-            Divider()
-        case .checking:
-            Text("正在检查 9A 登录密钥")
-            Divider()
-        case .unpaired:
-            Button("配对 9A 登录密钥…") { model.pairSSH() }
-            Divider()
         case .noHosts:
             Button("添加白名单主机…") { model.editSSHHosts() }.disabled(!model.canEditSSHHosts)
             Divider()
@@ -63,9 +45,8 @@ struct SSHLoginMenu: View {
         case .paused:
             Text("锁屏期间暂停 SSH 登录")
             Divider()
-        case .failed(let error), .keyError(let error):
+        case .failed(let error):
             Text(error)
-            Button("重新检查 9A") { model.send(.refreshLogin) }
             Divider()
         case .ready: EmptyView()
         }
@@ -96,15 +77,6 @@ struct SSHLoginMenu: View {
         alert.addButton(withTitle: "关闭")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
-    }
-}
-
-private extension LoginStatus.Phase {
-    var needsRetry: Bool {
-        switch self {
-        case .keyError, .failed: true
-        default: false
-        }
     }
 }
 

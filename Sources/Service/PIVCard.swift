@@ -3,24 +3,28 @@ import Foundation
 import SigningShared
 import YubiKit
 
-struct PairedDevice: Codable, Equatable, Sendable {
-    let serial: UInt
-    let certificate: String
-    let publicKey: String
-
-    // Compatible with pairing records from the original release.
-    enum CodingKeys: String, CodingKey { case serial, certificate, publicKey = "public" }
-}
-
 struct ReaderNotReady: LocalizedError {
     var errorDescription: String? { "正在等待读卡器。" }
 }
 
 struct PINRequired: Error {}
 
+struct DeviceMismatch: LocalizedError {
+    var errorDescription: String? { "设备证书或序列号与配对记录不符。" }
+}
+
+struct PINUnavailable: LocalizedError {
+    let remaining: Int
+    var errorDescription: String? { remaining == 0 ? "PIV PIN 已锁定。" : "剩余 PIN 次数较少，请手动授权。" }
+}
+
+extension KeySlot {
+    var piv: PIV.Slot { self == .git ? .cardAuth : .authentication }
+}
+
 /// Only a metadata lookup identifies which slot a missing reference belongs to.
 struct SlotError: LocalizedError {
-    enum Problem { case missing, keyType, policy, unreadable }
+    enum Problem { case missing, keyType, policy, unreadable, changed }
     let slot: PIV.Slot
     let problem: Problem
 
@@ -35,6 +39,7 @@ struct SlotError: LocalizedError {
         case .keyType: return "\(name) 密钥类型不支持"
         case .policy: return "\(name) 密钥策略不兼容"
         case .unreadable: return "无法读取 \(name)"
+        case .changed: return "\(name) 公钥已更改，请重新配对。"
         }
     }
 }
@@ -47,18 +52,12 @@ protocol SigningSlot: Sendable {
 /// Public information that can be retained while the reader is free.
 struct CardIdentity: Sendable {
     let pairing: PairedDevice
-    let sshKey: Data
     let reader: String
-    var fingerprint: String { LoginSettings.fingerprint(sshKey) }
 }
 
-struct PIVCard: SigningSlot {
+struct PIVCard: Sendable {
     let session: PIVSession
     let identity: CardIdentity
-    let publicKey: Curve25519.Signing.PublicKey
-    private let slot: PIV.Slot
-
-    var sshKey: Data { SSHAgentProtocol.ed25519(publicKey.rawRepresentation) }
 
     @MainActor static func withCard<T>(trust: DeviceTrust, serial: UInt?, expected: CardIdentity? = nil,
                                        until deadline: ContinuousClock.Instant,
@@ -106,30 +105,23 @@ struct PIVCard: SigningSlot {
         guard refs.count == 1 else { throw ServiceError("未找到唯一的 SCP11b 设备凭据。") }
         let bundle = try await domain.getCertificateBundle(for: refs[0])
         let (key, fingerprint) = try trust.validate(bundle)
-        if let expected, expected.certificate != fingerprint { throw ServiceError("设备证书与配对记录不符。") }
+        if let expected, expected.certificate != fingerprint { throw DeviceMismatch() }
         let params = try SCP11KeyParams(keyRef: refs[0], pkSdEcka: key)
         let session = try await PIVSession.makeSession(connection: connection, scpKeyParams: params)
         let actual = try await session.getSerialNumber()
+        let pairing = PairedDevice(serial: actual, certificate: fingerprint)
+        guard expected == nil || expected == pairing else { throw DeviceMismatch() }
         guard serial == nil || serial == actual else { throw ServiceError("设备序列号与目标不符。") }
-        let publicKey = try await slotKey(session, .cardAuth)
-        let blob = SSHAgentProtocol.ed25519(publicKey.rawRepresentation)
-        let pairing = PairedDevice(serial: actual, certificate: fingerprint, publicKey: "ssh-ed25519 " + blob.base64EncodedString())
-        guard expected == nil || expected == pairing else { throw ServiceError("设备或 9E 公钥已更改，请重新配对。") }
-        return PIVCard(session: session, identity: CardIdentity(pairing: pairing, sshKey: blob, reader: reader),
-                       publicKey: publicKey, slot: .cardAuth)
+        return PIVCard(session: session, identity: CardIdentity(pairing: pairing, reader: reader))
     }
 
-    /// Only inspect 9A on an already authenticated device channel. The device's
-    /// 9E pairing remains independent of this optional slot.
-    func loginSlot(expected: Data? = nil) async throws -> PIVCard {
-        let key = try await Self.slotKey(session, .authentication)
-        let login = PIVCard(session: session, identity: identity, publicKey: key, slot: .authentication)
-        guard login.sshKey != identity.sshKey else { throw ServiceError("9A 与 9E 必须使用不同的密钥。") }
-        guard expected == nil || expected == login.sshKey else { throw ServiceError("9A 公钥已更改，请重新配对。") }
-        return login
+    func checkPINAttempts(minimum: Int) async throws {
+        let remaining = try await session.getPinMetadata().retriesRemaining
+        guard remaining >= minimum else { throw PINUnavailable(remaining: remaining) }
     }
 
-    private static func slotKey(_ session: PIVSession, _ slot: PIV.Slot) async throws -> Curve25519.Signing.PublicKey {
+    func signingSlot(_ purpose: KeySlot, expected: Data? = nil) async throws -> PIVSigningSlot {
+        let slot = purpose.piv
         let info: PIV.SlotMetadata
         do { info = try await session.getMetadata(in: slot) }
         catch {
@@ -143,20 +135,27 @@ struct PIVCard: SigningSlot {
         guard let result = try? Curve25519.Signing.PublicKey(rawRepresentation: key.keyData) else {
             throw SlotError(slot: slot, problem: .unreadable)
         }
-        return result
+        let selected = PIVSigningSlot(card: self, purpose: purpose, publicKey: result)
+        guard expected == nil || selected.sshKey == expected else { throw SlotError(slot: slot, problem: .changed) }
+        return selected
     }
+}
+
+struct PIVSigningSlot: SigningSlot {
+    let card: PIVCard
+    let purpose: KeySlot
+    let publicKey: Curve25519.Signing.PublicKey
+
+    var sshKey: Data { SSHAgentProtocol.ed25519(publicKey.rawRepresentation) }
 
     func checkPINConditions(minimumAttempts: Int) async throws {
-        let current = try await Self.slotKey(session, slot)
-        guard current.rawRepresentation == publicKey.rawRepresentation else { throw ServiceError("PIV 公钥已更改。") }
-        guard try await session.getPinMetadata().retriesRemaining >= minimumAttempts else {
-            throw ServiceError(minimumAttempts == 1 ? "PIV PIN 已锁定。" : "剩余 PIN 次数较少，请手动授权。")
-        }
+        _ = try await card.signingSlot(purpose, expected: sshKey)
+        try await card.checkPINAttempts(minimum: minimumAttempts)
     }
 
     func sign(_ message: Data) async throws -> Data {
         let signature: Data
-        do { signature = try await session.sign(message, in: slot, keyType: .ed25519) }
+        do { signature = try await card.session.sign(message, in: purpose.piv, keyType: .ed25519) }
         catch where error.responseStatus?.status == .securityConditionNotSatisfied { throw PINRequired() }
         guard publicKey.isValidSignature(signature, for: message) else { throw ServiceError("PIV 签名未通过验签。") }
         return signature

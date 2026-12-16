@@ -13,10 +13,10 @@ final class PINPanelTests: XCTestCase {
         var submitted: Data?
         let controller = PINPanel(token: "test", serial: 0, sealingKey: try PINEnvelope.publicKey(wireKey as Data)) {
             submitted = $0
-            XCTAssertFalse(app.windows.contains { $0.title == "YubiKey 签名授权" && $0.isVisible })
+            XCTAssertFalse(app.windows.contains { $0.title == "解锁 YubiKey PIV" && $0.isVisible })
         }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        let panel = try XCTUnwrap(app.windows.first { $0.title == "YubiKey 签名授权" })
+        let panel = try XCTUnwrap(app.windows.first { $0.title == "解锁 YubiKey PIV" })
         let views = descendants(try XCTUnwrap(panel.contentView))
         let field = try XCTUnwrap(views.compactMap { $0 as? NSSecureTextField }.first)
         let button = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == "验证" })

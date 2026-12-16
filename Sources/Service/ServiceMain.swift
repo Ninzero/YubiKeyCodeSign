@@ -39,12 +39,22 @@ enum ServiceMain {
                 let usb = USBMonitor.shared
                 try usb.watch(entry)
                 defer { usb.clear() }
-                let identity = try await PIVCard.withCard(trust: trust, serial: serial == 0 ? nil : serial,
+                let inspection = try await PIVCard.withCard(trust: trust, serial: serial == 0 ? nil : serial,
                     until: .now.advanced(by: CardConnection.acquisitionTimeout), checkAttachment: {
                         guard usb.present else { throw ReaderNotReady() }
-                    }) { $0.identity }
-                SigningService.emit(ServiceStatus("inspect", message: "已验证设备证书、SCP11b 通道及 9E 策略。",
-                                                  serial: identity.pairing.serial, fingerprint: identity.fingerprint))
+                    }) { card in
+                        var details = ["已验证设备证书和 SCP11b 通道。"]
+                        for slot in [KeySlot.git, .login] {
+                            do {
+                                let key = try await card.signingSlot(slot).sshKey
+                                details.append("\(slot.rawValue) \(LoginSettings.fingerprint(key))")
+                            } catch let error as SlotError { details.append(error.localizedDescription) }
+                        }
+                        let device = card.identity.pairing
+                        return ServiceStatus("inspect", message: details.joined(separator: " "),
+                                             serial: device.serial, certificate: device.certificate)
+                    }
+                SigningService.emit(inspection)
                 return
             }
             let gitEnabled = args.count == 4 && args.last == "--manage-git"

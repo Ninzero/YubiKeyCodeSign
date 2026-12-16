@@ -93,12 +93,12 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if state == "pin" && event.prompt { askForPIN() }
     }
 
-    func send(_ operation: Control.Operation, sealedPIN: Data? = nil, loginFingerprint: String? = nil,
+    func send(_ operation: Control.Operation, sealedPIN: Data? = nil, slot: KeySlot? = nil, fingerprint: String? = nil,
               loginHostEdit: LoginHostEdit? = nil) {
         if operation == .lock { closeHostEditor() }
         let command = Control(operation, token: token, sealedPIN: sealedPIN,
                               loginSettings: operation == .configureLogin ? sshSettings : nil,
-                              loginFingerprint: loginFingerprint, loginHostEdit: loginHostEdit)
+                              slot: slot, fingerprint: fingerprint, loginHostEdit: loginHostEdit)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let control,
@@ -118,8 +118,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if let panel = pinPanel, panel.token == token { panel.show(); return }
         closePanel()
         let expected = token
-        pinPanel = PINPanel(token: expected, serial: serial, sealingKey: sealingKey,
-                            sshEnabled: sshSettings.enabled) { [weak self] ciphertext in
+        pinPanel = PINPanel(token: expected, serial: serial, sealingKey: sealingKey) { [weak self] ciphertext in
             guard let self, self.token == expected, self.state == "pin" else { return }
             self.send(.unlock, sealedPIN: ciphertext)
         }
@@ -127,11 +126,17 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     func pair() {
-        guard state == "candidate", let fingerprint = status.fingerprint else { return }
+        guard state == "candidate", let certificate = status.certificate else { return }
         let expected = token
         let alert = NSAlert()
-        alert.messageText = status.paired ? "替换已配对的签名密钥？" : "配对此 YubiKey？"
-        alert.informativeText = "序列号 \(serial)\n9E 公钥指纹\n\(fingerprint)"
+        alert.messageText = status.paired ? "替换已配对的 YubiKey？" : "配对此 YubiKey？"
+        alert.informativeText = """
+        序列号 \(serial)
+        设备证书指纹（SHA-256）
+        \(certificate)
+
+        解锁后，可在“Git 签名”和“SSH 登录”中分别配对所需的密钥。
+        """
         alert.addButton(withTitle: "配对")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
@@ -152,14 +157,10 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         sshSettings = settings
         UserDefaults.standard.set(data, forKey: "sshLoginSettings")
         send(.configureLogin)
-        if pinPanel != nil {
-            closePanel()
-            askForPIN()
-        }
     }
 
     var canEditSSHHosts: Bool {
-        state == "ready" && sshSettings.enabled && sshStatus?.paired == true && sshStatus?.editor != nil
+        state == "ready" && sshSettings.enabled && status.ssh?.pairedKey != nil && sshStatus?.editor != nil
     }
 
     private func closeHostEditor() {
@@ -192,22 +193,26 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         window.makeKeyAndOrderFront(nil)
     }
 
-    func pairSSH() {
-        guard let fingerprint = sshStatus?.fingerprint else { return }
+    func pairKey(_ slot: KeySlot) {
+        guard state == "ready", case .unpaired(let key) = status[slot] else { return }
+        let fingerprint = LoginSettings.fingerprint(key)
         let expected = token
         let alert = NSAlert()
-        alert.messageText = "允许此 9A 密钥用于 SSH 登录？"
-        alert.informativeText = """
-        YubiKey \(serial) · 9A
-        \(fingerprint)
-
-        配对会替换之前的登录密钥记录。请在“服务器白名单”中登记域名或 SSH 别名。解锁后，系统 SSH 可为这些主机请求登录签名，无需再次确认。更换 9A 后需重新核对白名单。
-        """
+        let detail: String
+        switch slot {
+        case .git:
+            alert.messageText = "允许此 9E 密钥用于 Git 签名？"
+            detail = "配对会替换之前的 Git 签名密钥记录。解锁并开启接管后，本机进程可请求 Git 签名，无需再次确认。"
+        case .login:
+            alert.messageText = "允许此 9A 密钥用于 SSH 登录？"
+            detail = "配对会替换之前的登录密钥记录。解锁并开启接管后，系统 SSH 可为白名单中的主机请求登录签名，无需再次确认。更换 9A 后需重新核对白名单。"
+        }
+        alert.informativeText = "YubiKey \(serial) · \(slot.rawValue) 公钥指纹\n\(fingerprint)\n\n\(detail)"
         alert.addButton(withTitle: "配对")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn, expected == token, sshStatus?.fingerprint == fingerprint {
-            send(.pairLogin, loginFingerprint: fingerprint)
+        if alert.runModal() == .alertFirstButtonReturn, expected == token, status[slot] == .unpaired(key) {
+            send(.pairKey, slot: slot, fingerprint: fingerprint)
         }
     }
 

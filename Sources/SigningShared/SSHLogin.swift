@@ -31,16 +31,13 @@ package struct LoginHostEdit: Codable, Equatable, Sendable {
 
 package struct LoginStatus: Codable, Equatable, Sendable {
     package enum Phase: Codable, Equatable, Sendable {
-        case waiting, checking, unpaired, confirmHosts, noHosts
+        case confirmHosts, noHosts
         case ready(hostCount: Int)
         case paused
-        case keyError(String)
         case failed(String)
     }
 
-    package var phase: Phase = .waiting
-    package var key: Data?
-    package var paired = false
+    package var phase: Phase = .noHosts
     package var ready: Bool {
         if case .ready = phase { return true }
         return false
@@ -49,8 +46,6 @@ package struct LoginStatus: Codable, Equatable, Sendable {
     package var savingHosts = false
     package var hostSaveError: String?
     package var recent: [String] = []
-    package var fingerprint: String? { key.map(LoginSettings.fingerprint) }
-    package var publicKey: String? { key.map { "ssh-ed25519 " + $0.base64EncodedString() } }
 
     package init() {}
 }

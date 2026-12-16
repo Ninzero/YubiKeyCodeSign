@@ -84,23 +84,59 @@ final class SSHLoginTests: XCTestCase {
         }
     }
 
-    func testConfirmedPairingIsBoundToBothKeysAndDevice() throws {
+    func testDeviceAndEachKeyRequireIndependentConfirmation() throws {
         let f = LoginFixture(), temp = try TestDirectory()
         defer { withExtendedLifetime(temp) {} }
-        let file = temp.url.appendingPathComponent("pair.json")
-        let device = PairedDevice(serial: 5, certificate: "cert", publicKey: "9E")
-        let pairing = LoginPairing(device: device, key: f.key)
-        XCTAssertFalse(try pairing.confirm(nil, in: file))
-        XCTAssertThrowsError(try pairing.confirm(LoginSettings.fingerprint(f.host), in: file))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-        XCTAssertTrue(try pairing.confirm(LoginSettings.fingerprint(f.key), in: file))
-        XCTAssertTrue(try pairing.confirm(nil, in: file))
-        XCTAssertFalse(try LoginPairing(device: device, key: f.host).confirm(nil, in: file))
-        for changed in [PairedDevice(serial: 6, certificate: "cert", publicKey: "9E"),
-                        PairedDevice(serial: 5, certificate: "new", publicKey: "9E"),
-                        PairedDevice(serial: 5, certificate: "cert", publicKey: "changed")] {
-            XCTAssertFalse(try LoginPairing(device: changed, key: f.key).confirm(nil, in: file))
+        let file = temp.url.appendingPathComponent("paired-device.json")
+        let device = PairedDevice(serial: 5, certificate: "cert")
+        for first in [KeySlot.login, .git] {
+            let second: KeySlot = first == .git ? .login : .git
+            var record = Pairing(device: device)
+            try record.save(to: file)
+            XCTAssertEqual(Pairing.load(from: file), record)
+            XCTAssertNil(record[first])
+            XCTAssertNil(record[second])
+            XCTAssertThrowsError(try record.confirm(first, key: f.key, fingerprint: LoginSettings.fingerprint(f.host), in: file))
+            XCTAssertNil(Pairing.load(from: file)?[first])
+
+            try record.confirm(first, key: f.key, fingerprint: LoginSettings.fingerprint(f.key), in: file)
+            XCTAssertEqual(Pairing.load(from: file)?[first], f.key)
+            XCTAssertNil(Pairing.load(from: file)?[second])
+            XCTAssertThrowsError(try record.confirm(second, key: f.key, fingerprint: LoginSettings.fingerprint(f.key), in: file))
+            try record.confirm(second, key: f.host, fingerprint: LoginSettings.fingerprint(f.host), in: file)
+
+            let replacement = LoginFixture().key
+            try record.confirm(first, key: replacement, fingerprint: LoginSettings.fingerprint(replacement), in: file)
+            let reloaded = try XCTUnwrap(Pairing.load(from: file))
+            XCTAssertEqual(reloaded[first], replacement)
+            XCTAssertEqual(reloaded[second], f.host)
+            XCTAssertEqual(reloaded.device, device)
         }
+    }
+
+    func testLegacyRecordsOnlyImportMatchingDeviceAndKeepSSHAcrossGitRotation() throws {
+        let f = LoginFixture(), temp = try TestDirectory()
+        defer { withExtendedLifetime(temp) {} }
+        let file = temp.url.appendingPathComponent("paired-device.json")
+        let login = temp.url.appendingPathComponent("paired-login.json")
+        let old = #"{"serial":5,"certificate":"cert","public":"ssh-ed25519 \#(f.host.base64EncodedString())"}"#
+        try Data(old.utf8).write(to: file)
+        XCTAssertEqual(Pairing.load(from: file)?[.git], f.host)
+        XCTAssertNil(Pairing.load(from: file)?[.login])
+        for device in [old.replacingOccurrences(of: ":5,", with: ":6,"),
+                       old.replacingOccurrences(of: #""cert""#, with: #""other""#), old] {
+            let record = #"{"device":\#(device),"key":"\#(f.key.base64EncodedString())"}"#
+            try Data(record.utf8).write(to: login)
+            XCTAssertEqual(Pairing.load(from: file)?[.login], device == old ? f.key : nil)
+        }
+        var migrated = try XCTUnwrap(Pairing.load(from: file))
+        let replacement = LoginFixture().host
+        try migrated.confirm(.git, key: replacement, fingerprint: LoginSettings.fingerprint(replacement), in: file)
+        XCTAssertEqual(Pairing.load(from: file)?[.login], f.key)
+        XCTAssertEqual(Pairing.load(from: file)?[.git], replacement)
+        try Pairing(device: PairedDevice(serial: 6, certificate: "new")).save(to: file)
+        XCTAssertNil(Pairing.load(from: file)?[.git])
+        XCTAssertNil(Pairing.load(from: file)?[.login])
     }
 
     func testPreferencesCannotInstallHostsAndLargestEditFitsControlChannel() throws {

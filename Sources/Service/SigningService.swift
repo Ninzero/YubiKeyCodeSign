@@ -3,21 +3,14 @@ import Foundation
 import SigningShared
 import YubiKit
 
-/// Keep old paired-device.json records valid. Replacing either key or
-/// the device requires a fresh 9A confirmation.
-struct LoginPairing: Codable, Equatable {
-    let device: PairedDevice
-    let key: Data
+/// Replacing the session invalidates queued work for just this slot.
+@MainActor
+private final class SlotSession {
+    let slot: KeySlot
+    var status: SlotStatus?
+    var check: Task<Void, Never>?
 
-    func confirm(_ fingerprint: String?, in file: URL) throws -> Bool {
-        guard let fingerprint else {
-            guard let data = try? Data(contentsOf: file) else { return false }
-            return (try? JSONDecoder().decode(Self.self, from: data)) == self
-        }
-        guard fingerprint == LoginSettings.fingerprint(key) else { throw ServiceError("9A 公钥已更改，请重新核对。") }
-        try JSONEncoder().encode(self).write(to: file, options: .atomic)
-        return true
-    }
+    init(_ slot: KeySlot) { self.slot = slot }
 }
 
 @MainActor
@@ -32,20 +25,23 @@ final class SigningService {
     private var gitEnabled: Bool
     private var gitError: String?
     private let usb = USBMonitor.shared
-    private var pair: PairedDevice?
+    private var pair: Pairing?
     private var token = UUID().uuidString
     private var identity: CardIdentity?
     private var vault: PINVault?
     private var ciphertext: Data?
-    private var server: SSHAgentServer?
+    private var unlocked: Bool {
+        ciphertext != nil && vault != nil && identity != nil && identity?.pairing == pair?.device
+    }
+    private var gitServer: SSHAgentServer?
+    private var gitSession = SlotSession(.git)
+    private var loginSession = SlotSession(.login)
     private let login: LoginAgent
     private var loginSettings = LoginSettings()
     private var loginStatus = LoginStatus()
     private var loginAccess = LoginHostAccess()
     private var loginHostText = ""
     private var loginHostFile: URL { pairFile.deletingLastPathComponent().appendingPathComponent("ssh-login.conf") }
-    private var loginRevision = UUID()
-    private var loginCheck: Task<Void, Never>?
     private var nextScan = ContinuousClock.now
     private var previousDevices: [UInt64: UInt] = [:]
     private var suppressPrompt: UInt64?
@@ -61,7 +57,7 @@ final class SigningService {
         runtime = SigningHistory.runtime
         pairFile = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/YubiKeyCodeSign/paired-device.json")
-        if let data = try? Data(contentsOf: pairFile) { pair = try? JSONDecoder().decode(PairedDevice.self, from: data) }
+        pair = Pairing.load(from: pairFile)
         guard let fd = try git.acquireServiceLock() else { throw ServiceError("另一个 YubiKeyCodeSign 实例正在运行。") }
         instanceLock = fd
         login = LoginAgent(runtime: runtime)
@@ -84,24 +80,22 @@ final class SigningService {
 
     private func status(_ state: String, _ message: String, prompt: Bool = false) {
         let event = ServiceStatus(state, token: token, message: message, paired: pair != nil,
-                                  serial: identity?.pairing.serial, fingerprint: identity?.fingerprint,
+                                  serial: identity?.pairing.serial, certificate: identity?.pairing.certificate,
                                   sealingKey: state == "pin" ? vault?.publicRepresentation : nil, prompt: prompt,
-                                  gitActive: gitEnabled && server != nil && gitError == nil,
-                                  gitError: gitError, login: currentLoginStatus)
+                                  git: gitSession.status, gitError: gitError,
+                                  ssh: loginSession.status, login: currentLoginStatus)
         guard event != lastStatus else { return }
         lastStatus = event
         Self.emit(event)
     }
 
     private func editSession(consoleUnlocked: Bool) -> UUID? {
-        let unlocked = server != nil && vault != nil && ciphertext != nil && usb.present
-        let paired = loginSettings.enabled && identity != nil && identity?.pairing == pair
-            && loginStatus.paired && loginStatus.key != nil
-        return loginAccess.update(unlocked: unlocked, paired: paired, consoleUnlocked: consoleUnlocked)
+        let paired = loginSettings.enabled && loginSession.status?.pairedKey != nil
+        return loginAccess.update(unlocked: unlocked && usb.present, paired: paired, consoleUnlocked: consoleUnlocked)
     }
 
     private var currentLoginStatus: LoginStatus? {
-        guard loginSettings.enabled else { return nil }
+        guard loginSession.status?.pairedKey != nil else { return nil }
         var status = loginStatus
         let unlocked = USBMonitor.consoleUnlocked
         if let session = editSession(consoleUnlocked: unlocked) {
@@ -117,13 +111,17 @@ final class SigningService {
         if let lastStatus { status(lastStatus.state, lastStatus.message) }
     }
 
-    private func requireAttachment(_ expected: String, login revision: UUID? = nil, editing session: UUID? = nil) throws {
+    private func requireAttachment(_ expected: String, signing access: SlotSession? = nil, editing session: UUID? = nil) throws {
         guard expected == token, getppid() == parent, usb.present, !Task.isCancelled else {
             throw ServiceError("本次连接已结束。")
         }
-        if let revision {
-            guard revision == loginRevision, loginSettings.enabled,
-                  loginSettings.allowLocked || USBMonitor.consoleUnlocked else { throw CancellationError() }
+        if let access {
+            guard unlocked, access === self.session(for: access.slot), access.status?.pairedKey != nil else {
+                throw CancellationError()
+            }
+            if access.slot == .login, !loginSettings.allowLocked && !USBMonitor.consoleUnlocked {
+                throw CancellationError()
+            }
         }
         if let session {
             guard session == editSession(consoleUnlocked: USBMonitor.consoleUnlocked) else { throw CancellationError() }
@@ -132,7 +130,7 @@ final class SigningService {
 
     private func updateGit() {
         do {
-            if gitEnabled, server != nil {
+            if gitEnabled, gitServer != nil {
                 let bin = executable.deletingLastPathComponent()
                 try git.activate(helper: bin.appendingPathComponent("git-ssh-sign"),
                                  include: bin.deletingLastPathComponent().appendingPathComponent("Resources/git-signing.inc"),
@@ -146,13 +144,10 @@ final class SigningService {
 
     private func endAuthorization() {
         token = UUID().uuidString
-        resetLogin()
         ciphertext = nil
         vault = nil
-        server?.stop()
-        server = nil
-        updateGit()
-        unlink(runtime.appendingPathComponent("active.pub").path)
+        reset(.git)
+        reset(.login)
     }
 
     func revoke() {
@@ -162,13 +157,23 @@ final class SigningService {
         nextScan = .now
     }
 
-    private func withCard<T>(token expected: String, serial: UInt?, login revision: UUID? = nil,
+    private func withCard<T>(token expected: String, serial: UInt?, signing access: SlotSession? = nil,
                              editing session: UUID? = nil,
                              until deadline: ContinuousClock.Instant = .now.advanced(by: CardConnection.acquisitionTimeout),
                              _ operation: @MainActor (PIVCard) async throws -> T) async throws -> T {
-        try await PIVCard.withCard(trust: trust, serial: serial, expected: identity, until: deadline,
-                                   checkAttachment: { try self.requireAttachment(expected, login: revision, editing: session) },
-                                   perform: operation)
+        do {
+            return try await PIVCard.withCard(trust: trust, serial: serial, expected: identity, until: deadline,
+                                              checkAttachment: {
+                                                  try self.requireAttachment(expected, signing: access, editing: session)
+                                              }, perform: operation)
+        } catch {
+            // Device identity and the PIN retry budget are shared. Even if the
+            // caller disconnected, revoke before another slot can use the card.
+            if token == expected, unlocked, error is DeviceMismatch || error is PINVault.Rejected || error is PINUnavailable {
+                fail(error, manual: true)
+            }
+            throw error
+        }
     }
 
     private func requestPIN() throws {
@@ -181,17 +186,18 @@ final class SigningService {
     private func fail(_ error: Error, manual: Bool = false) {
         if manual { suppressPrompt = usb.entry }
         let message = Self.display(error)
-        let keyFailure = (error as? SlotError)?.slot == .cardAuth
-        pinMessage = manual && !keyFailure ? message : "待解锁"
+        pinMessage = manual ? message : "待解锁"
         revoke()
-        status(keyFailure ? "keyUnavailable" : "unavailable", message)
+        status("unavailable", message)
         if !manual { nextScan = .now.advanced(by: .seconds(4)) }
     }
 
     static func display(_ error: Error) -> String {
+        if let e = error as? DeviceMismatch { return e.localizedDescription }
         if let e = error as? SlotError { return e.localizedDescription }
         if let e = error as? ServiceError { return e.localizedDescription }
         if let e = error as? PINVault.Rejected { return e.localizedDescription }
+        if let e = error as? PINUnavailable { return e.localizedDescription }
         if let e = error as? ReaderNotReady { return e.localizedDescription }
         if let e = error as? PIVSessionError, let sw = e.responseStatus {
             if sw.status == .referencedDataNotFound { return "智能卡未找到所需数据。" }
@@ -214,12 +220,12 @@ final class SigningService {
                 }
             }
             if let identity {
-                if server == nil, identity.pairing == pair { try requestPIN() }
-                else if loginStatus.paired { updateStatus() }
+                if !unlocked, identity.pairing == pair?.device { try requestPIN() }
+                else if loginSession.status?.pairedKey != nil { updateStatus() }
                 return
             }
             guard !devices.isEmpty else { status("absent", "等待插入"); return }
-            guard let entry = USBMonitor.choose(in: devices, pairedSerial: pair?.serial) else {
+            guard let entry = USBMonitor.choose(in: devices, pairedSerial: pair?.device.serial) else {
                 status("unavailable", "请暂时只插入要使用的 YubiKey，以确定 USB 连接。")
                 return
             }
@@ -227,7 +233,7 @@ final class SigningService {
             defer { hardware.release() }
             try usb.watch(entry)
             let expected = token
-            let serial = devices[entry].flatMap { $0 == 0 ? nil : $0 } ?? (devices.count > 1 ? pair?.serial : nil)
+            let serial = devices[entry].flatMap { $0 == 0 ? nil : $0 } ?? (devices.count > 1 ? pair?.device.serial : nil)
             let found: CardIdentity
             do {
                 found = try await withCard(token: expected, serial: serial) { $0.identity }
@@ -237,8 +243,8 @@ final class SigningService {
                 return
             }
             identity = found
-            if found.pairing == pair { try requestPIN() }
-            else { status("candidate", "9E 待配对") }
+            if found.pairing == pair?.device { try requestPIN() }
+            else { status("candidate", "待配对") }
         } catch { fail(error) }
     }
 
@@ -246,17 +252,16 @@ final class SigningService {
         if command.op == .configureLogin {
             guard let settings = command.loginSettings else { return }
             loginSettings = settings
-            refreshLogin()
+            refresh(.login)
             return
         }
         if command.op == .enableGit || command.op == .disableGit {
             gitEnabled = command.op == .enableGit
-            updateGit()
-            updateStatus()
+            refresh(.git)
             return
         }
         if command.op == .refresh {
-            if server == nil { revoke() }
+            if !unlocked { revoke() }
             nextScan = .now
             await scan()
             return
@@ -265,57 +270,51 @@ final class SigningService {
         do {
             try requireAttachment(command.token)
             switch command.op {
-            case .refreshLogin:
-                refreshLogin()
+            case .refreshKey:
+                guard let slot = command.slot, unlocked else { return }
+                refresh(slot)
             case .setLoginHosts:
-                guard let edit = command.loginHostEdit, let key = loginStatus.key else { return }
-                await saveLoginHosts(edit, key: key, token: command.token, revision: loginRevision)
-            case .pairLogin:
-                guard let fingerprint = command.loginFingerprint, fingerprint == loginStatus.fingerprint,
-                      !loginStatus.paired, USBMonitor.consoleUnlocked else { return }
-                refreshLogin(confirming: fingerprint)
+                guard let edit = command.loginHostEdit, let key = loginSession.status?.pairedKey else { return }
+                await saveLoginHosts(edit, key: key, token: command.token, access: loginSession)
+            case .pairKey:
+                guard let slot = command.slot, let fingerprint = command.fingerprint,
+                      case .unpaired(let key) = session(for: slot).status,
+                      fingerprint == LoginSettings.fingerprint(key), USBMonitor.consoleUnlocked else { return }
+                refresh(slot, confirming: fingerprint)
             case .lock:
+                guard identity.pairing == pair?.device else { return }
                 suppressPrompt = usb.entry
                 pinMessage = "已锁定"
                 endAuthorization()
                 try requestPIN()
             case .pair:
-                guard server == nil, identity.pairing != pair, hardware.tryAcquire() else { return }
+                guard !unlocked, identity.pairing != pair?.device, USBMonitor.consoleUnlocked, hardware.tryAcquire() else { return }
                 defer { hardware.release() }
                 // The reader was free while the user confirmed the fingerprint.
                 let confirmed = try await withCard(token: command.token, serial: identity.pairing.serial) { $0.identity.pairing }
                 try requireAttachment(command.token)
-                try FileManager.default.createDirectory(at: pairFile.deletingLastPathComponent(),
-                                                       withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try JSONEncoder().encode(confirmed).write(to: pairFile, options: .atomic)
-                pair = confirmed
+                guard confirmed == identity.pairing, USBMonitor.consoleUnlocked else { return }
+                let pairing = Pairing(device: confirmed)
+                try pairing.save(to: pairFile)
+                pair = pairing
                 suppressPrompt = nil
                 pinMessage = "待解锁"
                 try requestPIN()
             case .unlock:
-                guard server == nil, identity.pairing == pair, let vault, let sealed = command.sealedPIN,
+                guard !unlocked, identity.pairing == pair?.device, let vault, let sealed = command.sealedPIN,
                       sealed.count <= 512, !sealed.isEmpty, hardware.tryAcquire() else { return }
                 defer { hardware.release() }
                 try await withCard(token: command.token, serial: identity.pairing.serial) { card in
-                    try await card.checkPINConditions(minimumAttempts: 1)
+                    try await card.checkPINAttempts(minimum: 1)
                     try self.requireAttachment(command.token)
                     guard USBMonitor.consoleUnlocked else { throw ServiceError("请解锁 Mac 后输入 PIN。") }
                     try await vault.verify(sealed, on: card)
-                    try self.requireAttachment(command.token)
-                    let challenge = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
-                    _ = try await card.sign(challenge)
                 }
                 try requireAttachment(command.token)
-                let expected = token
-                server = try SSHAgentServer(path: runtime.appendingPathComponent("agent.sock").path) { [weak self] frame in
-                    guard let self else { return SSHAgentProtocol.failure }
-                    return await self.respond(frame, token: expected)
-                }
-                try Data(identity.pairing.publicKey.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
                 ciphertext = sealed
-                updateGit()
                 status("ready", "已解锁")
-                refreshLogin()
+                refresh(.git)
+                refresh(.login)
             case .refresh, .enableGit, .disableGit, .configureLogin: break
             }
         } catch is ReaderNotReady {
@@ -328,29 +327,83 @@ final class SigningService {
         } catch { if token == command.token { fail(error, manual: true) } }
     }
 
-    private func resetLogin() {
-        loginRevision = UUID()
-        loginAccess = LoginHostAccess()
-        loginHostText = ""
-        loginCheck?.cancel()
-        loginCheck = nil
-        login.stop()
-        loginStatus = LoginStatus()
+    private func session(for slot: KeySlot) -> SlotSession { slot == .git ? gitSession : loginSession }
+
+    private func reset(_ slot: KeySlot) {
+        session(for: slot).check?.cancel()
+        switch slot {
+        case .git:
+            gitSession = SlotSession(.git)
+            gitServer?.stop()
+            gitServer = nil
+            unlink(runtime.appendingPathComponent("active.pub").path)
+            updateGit()
+        case .login:
+            loginSession = SlotSession(.login)
+            loginAccess = LoginHostAccess()
+            loginHostText = ""
+            login.stop()
+            loginStatus = LoginStatus()
+        }
     }
 
-    // An SSH operation verifies the shared 9E identity before accessing 9A.
-    // Only a failure of the latter is local to SSH.
-    private func handleSlotError(_ error: SlotError) {
-        if error.slot == .cardAuth {
-            fail(error, manual: true)
-        } else {
-            resetLogin()
-            loginStatus.phase = .keyError(error.localizedDescription)
+    private func refresh(_ slot: KeySlot, confirming fingerprint: String? = nil) {
+        reset(slot)
+        let enabled = slot == .git ? gitEnabled : loginSettings.enabled
+        guard enabled, unlocked, let identity else { updateStatus(); return }
+        let expected = token, access = session(for: slot)
+        access.status = .checking
+        updateStatus()
+        access.check = Task {
+            do {
+                let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
+                try await hardware.acquire(until: deadline)
+                defer { hardware.release() }
+                try requireAttachment(expected)
+                let key = try await withCard(token: expected, serial: identity.pairing.serial, until: deadline) { card in
+                    try await card.signingSlot(slot).sshKey
+                }
+                try requireAttachment(expected)
+                guard access === session(for: slot), var pairing = pair, pairing.device == identity.pairing else { return }
+                if let fingerprint {
+                    guard USBMonitor.consoleUnlocked else { throw ServiceError("请解锁 Mac 后重新配对。") }
+                    try pairing.confirm(slot, key: key, fingerprint: fingerprint, in: pairFile)
+                    pair = pairing
+                }
+                if pairing[slot] != key {
+                    access.status = .unpaired(key)
+                } else {
+                    access.status = .paired(key)
+                    switch slot {
+                    case .git:
+                        try startGit(key: key, token: expected, access: access)
+                    case .login:
+                        // A bad host file must leave the confirmed 9A available to repair it.
+                        do { try startLogin(key: key, token: expected, access: access) }
+                        catch { loginStatus.phase = .failed(Self.display(error)) }
+                    }
+                }
+            } catch {
+                guard access === session(for: slot), expected == token else { return }
+                access.status = Self.slotFailure(error)
+            }
             updateStatus()
         }
     }
 
-    private func saveLoginHosts(_ edit: LoginHostEdit, key: Data, token expected: String, revision: UUID) async {
+    private static func slotFailure(_ error: Error) -> SlotStatus {
+        if let error = error as? SlotError { return .keyError(error.localizedDescription) }
+        return .failed(display(error))
+    }
+
+    private func suspend(_ access: SlotSession, error: Error) {
+        guard access === session(for: access.slot) else { return }
+        reset(access.slot)
+        session(for: access.slot).status = Self.slotFailure(error)
+        updateStatus()
+    }
+
+    private func saveLoginHosts(_ edit: LoginHostEdit, key: Data, token expected: String, access: SlotSession) async {
         guard !loginStatus.savingHosts, editSession(consoleUnlocked: USBMonitor.consoleUnlocked) == edit.session else {
             updateStatus()
             return
@@ -359,65 +412,48 @@ final class SigningService {
         loginStatus.hostSaveError = nil
         updateStatus()
         defer {
-            if revision == loginRevision {
+            if access === loginSession {
                 loginStatus.savingHosts = false
                 updateStatus()
             }
         }
         do {
             try await LoginHostFile.save(edit, to: loginHostFile, key: key, authorize: {
-                try self.requireAttachment(expected, login: revision)
+                try self.requireAttachment(expected, signing: access)
                 return self.editSession(consoleUnlocked: USBMonitor.consoleUnlocked)
             }, sign: { message in
-                try await self.signOnCard(message, token: expected, login: revision, editing: edit.session)
+                try await self.signOnCard(message, token: expected, access: access, editing: edit.session)
             })
-            refreshLogin()
+            refresh(.login)
         } catch is CancellationError { return }
         catch {
-            guard token == expected else { return }
-            if error is PINVault.Rejected { fail(error, manual: true); return }
-            guard revision == loginRevision else { return }
-            if let error = error as? SlotError { handleSlotError(error); return }
+            guard token == expected, access === loginSession else { return }
+            if error is SlotError { suspend(access, error: error); return }
             loginStatus.hostSaveError = "白名单未保存 · " + error.localizedDescription
         }
     }
 
-    private func refreshLogin(confirming fingerprint: String? = nil) {
-        resetLogin()
-        guard loginSettings.enabled, server != nil, let identity, identity.pairing == pair else {
-            updateStatus()
-            return
-        }
-        loginStatus.phase = .checking
-        updateStatus()
-        let expected = token, revision = loginRevision
-        loginCheck = Task {
-            do {
-                let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
-                try await hardware.acquire(until: deadline)
-                defer { hardware.release() }
-                try requireAttachment(expected)
-                let key = try await withCard(token: expected, serial: identity.pairing.serial, until: deadline) { card in
-                    try await card.loginSlot().sshKey
-                }
-                try requireAttachment(expected)
-                guard revision == loginRevision, fingerprint == nil || USBMonitor.consoleUnlocked else { throw CancellationError() }
-                loginStatus.key = key
-                let pairing = LoginPairing(device: identity.pairing, key: key)
-                let file = pairFile.deletingLastPathComponent().appendingPathComponent("paired-login.json")
-                loginStatus.paired = try pairing.confirm(fingerprint, in: file)
-                if loginStatus.paired { try startLogin(key: key, token: expected, revision: revision) }
-                else { loginStatus.phase = .unpaired }
-            } catch {
-                guard revision == loginRevision, expected == token else { return }
-                if let error = error as? SlotError { handleSlotError(error); return }
-                loginStatus.phase = .failed(Self.display(error))
+    private func startGit(key: Data, token expected: String, access: SlotSession) throws {
+        let server = try SSHAgentServer(path: runtime.appendingPathComponent("agent.sock").path) { [weak self] frame in
+            guard let self, (try? self.requireAttachment(expected, signing: access)) != nil,
+                  let request = SSHAgentProtocol.request(frame, key: key) else { return SSHAgentProtocol.failure }
+            switch request {
+            case .identities: return SSHAgentProtocol.identity(key)
+            case .sign(let message): return await self.sign(message, token: expected, access: access)
             }
-            updateStatus()
         }
+        do {
+            let text = "ssh-ed25519 " + key.base64EncodedString()
+            try Data(text.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
+        } catch {
+            server.stop()
+            throw error
+        }
+        gitServer = server
+        updateGit()
     }
 
-    private func startLogin(key: Data, token expected: String, revision: UUID) throws {
+    private func startLogin(key: Data, token expected: String, access: SlotSession) throws {
         let hosts: LoginHostList
         switch try LoginHostFile.load(from: loginHostFile, key: key) {
         case .pendingConfirmation(let draft):
@@ -433,11 +469,11 @@ final class SigningService {
         }
         try login.start(key: key, hosts: hosts, available: { [weak self] in
             guard let self else { return false }
-            return (try? self.requireAttachment(expected, login: revision)) != nil
+            return (try? self.requireAttachment(expected, signing: access)) != nil
         }, sign: { [weak self] request in
             guard let self else { return SSHAgentProtocol.failure }
-            let result = await self.sign(request.message, token: expected, login: revision)
-            if revision == self.loginRevision {
+            let result = await self.sign(request.message, token: expected, access: access)
+            if access === self.loginSession {
                 let outcome = result == SSHAgentProtocol.failure ? "签名失败" : "已签名"
                 let time = Date().formatted(date: .abbreviated, time: .standard)
                 self.loginStatus.recent.insert("\(time)  \(outcome)  \(request.username)@\(request.originalHost)", at: 0)
@@ -449,62 +485,40 @@ final class SigningService {
         loginStatus.phase = .ready(hostCount: hosts.routes.count)
     }
 
-    private func respond(_ frame: Data, token expected: String) async -> Data {
-        guard let identity, identity.pairing == pair, server != nil, (try? requireAttachment(expected)) != nil,
-              let request = SSHAgentProtocol.request(frame, key: identity.sshKey) else { return SSHAgentProtocol.failure }
-        switch request {
-        case .identities: return SSHAgentProtocol.identity(identity.sshKey)
-        case .sign(let message): return await sign(message, token: expected)
-        }
-    }
-
     // Git, SSH and explicit allowlist updates share the card queue and PIN
     // retry budget. Recheck the grant after waiting and before each APDU.
-    private func signOnCard(_ message: Data, token expected: String, login revision: UUID?,
+    private func signOnCard(_ message: Data, token expected: String, access: SlotSession,
                             editing session: UUID? = nil) async throws -> Data {
-        guard let identity, identity.pairing == pair, server != nil else { throw CancellationError() }
+        guard let identity, let key = access.status?.pairedKey, pair?[access.slot] == key,
+              access.slot == .git || loginStatus.ready || session != nil else { throw CancellationError() }
         let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
         try await hardware.acquire(until: deadline)
         defer { hardware.release() }
-        try requireAttachment(expected, login: revision, editing: session)
-        let signature = try await withCard(token: expected, serial: identity.pairing.serial, login: revision,
+        try requireAttachment(expected, signing: access, editing: session)
+        let signature = try await withCard(token: expected, serial: identity.pairing.serial, signing: access,
                                            editing: session, until: deadline) { card in
-            let slot: PIVCard
-            if revision != nil {
-                guard self.loginStatus.ready || session != nil, let key = self.loginStatus.key else { throw CancellationError() }
-                slot = try await card.loginSlot(expected: key)
-            } else { slot = card }
+            let slot = try await card.signingSlot(access.slot, expected: key)
             return try await slot.signAfterReset(message, checkAttachment: {
-                try self.requireAttachment(expected, login: revision, editing: session)
+                try self.requireAttachment(expected, signing: access, editing: session)
             }) {
-                guard let vault = self.vault, let ciphertext = self.ciphertext else { throw ServiceError("本次 PIN 授权已失效。") }
-                try await vault.verify(ciphertext, on: slot)
+                guard let vault = self.vault, let ciphertext = self.ciphertext else { throw CancellationError() }
+                try await vault.verify(ciphertext, on: card)
             }
         }
-        try requireAttachment(expected, login: revision, editing: session)
+        try requireAttachment(expected, signing: access, editing: session)
         return signature
     }
 
-    private func sign(_ message: Data, token expected: String, login revision: UUID? = nil) async -> Data {
+    private func sign(_ message: Data, token expected: String, access: SlotSession) async -> Data {
         do {
-            let signature = try await signOnCard(message, token: expected, login: revision)
-            try requireAttachment(expected, login: revision)
+            let signature = try await signOnCard(message, token: expected, access: access)
+            try requireAttachment(expected, signing: access)
             status("ready", "已解锁")
             return SSHAgentProtocol.signed(signature)
         } catch is ReaderNotReady {
             if token == expected { status("ready", "读卡器暂不可用，本次签名授权仍有效。") }
         } catch {
-            guard token == expected else { return SSHAgentProtocol.failure }
-            // A rejected PIN consumes the shared retry budget even if the
-            // requesting client has gone away. Slot-specific failures do not.
-            if error is PINVault.Rejected || (revision == nil && !Task.isCancelled) {
-                fail(error, manual: true)
-            } else if let revision, (try? requireAttachment(expected, login: revision)) != nil {
-                if let error = error as? SlotError { handleSlotError(error); return SSHAgentProtocol.failure }
-                resetLogin()
-                loginStatus.phase = .failed("SSH 登录已暂停 · " + Self.display(error))
-                updateStatus()
-            }
+            if (try? requireAttachment(expected, signing: access)) != nil { suspend(access, error: error) }
         }
         return SSHAgentProtocol.failure
     }

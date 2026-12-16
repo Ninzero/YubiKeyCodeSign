@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SigningShared
 import XCTest
 import YubiKit
 @testable import Service
@@ -28,9 +29,10 @@ final class ServiceTests: XCTestCase {
         }
     }
 
-    @MainActor func testUSBPairSelectionAndOldRecord() throws {
-        let record = try JSONDecoder().decode(PairedDevice.self, from: Data(#"{"serial":1,"certificate":"test","public":"test-key"}"#.utf8))
-        XCTAssertEqual(record.publicKey, "test-key")
+    @MainActor func testUSBPairSelectionWithoutKeys() throws {
+        let record = try JSONDecoder().decode(PairedDevice.self, from: Data(#"{"serial":1,"certificate":"test"}"#.utf8))
+        XCTAssertEqual(KeySlot.git.piv, .cardAuth)
+        XCTAssertEqual(KeySlot.login.piv, .authentication)
         XCTAssertEqual(USBMonitor.choose(in: [10: 1, 20: 2], pairedSerial: record.serial), 10)
         XCTAssertEqual(USBMonitor.choose(in: [10: 0, 20: 2], pairedSerial: 1), 10)
         XCTAssertNil(USBMonitor.choose(in: [10: 0, 20: 0], pairedSerial: 1))
