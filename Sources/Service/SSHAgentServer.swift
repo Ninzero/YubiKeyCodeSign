@@ -14,13 +14,7 @@ final class SSHAgentServer {
     private let idleTimeout: Int
 
     nonisolated static func address(for path: String) throws -> sockaddr_un {
-        var address = sockaddr_un()
-        let pathBytes = path.utf8CString
-        guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw POSIXError(.ENAMETOOLONG) }
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) }) }
-        return address
+        try SSHAgentSocket.address(for: path)
     }
 
     convenience init(path: String, respond: @escaping Responder) throws {
@@ -36,7 +30,7 @@ final class SSHAgentServer {
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var bound = false
         do {
-            try Self.configure(fd)
+            try SSHAgentSocket.configure(fd)
             let result = withUnsafePointer(to: &address) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
             }
@@ -54,19 +48,11 @@ final class SSHAgentServer {
         source.resume()
     }
 
-    nonisolated static func configure(_ fd: Int32) throws {
-        var yes: Int32 = 1
-        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0 else {
-            throw POSIXError(.EIO)
-        }
-    }
-
     private func acceptClient(_ listener: Int32) {
         guard !source.isCancelled else { return }
         let fd = accept(listener, nil, nil)
         guard fd >= 0 else { return }
-        guard clients.count < 16, (try? Self.configure(fd)) != nil else { close(fd); return }
+        guard clients.count < 16, (try? SSHAgentSocket.configure(fd)) != nil else { close(fd); return }
         clients[fd] = AgentClient(fd: fd, idleTimeout: idleTimeout, respond: makeResponder(fd)) { [weak self] in self?.clients[fd] = nil }
     }
 

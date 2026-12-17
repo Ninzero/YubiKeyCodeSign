@@ -9,7 +9,7 @@ const peer = new Server({ hostKeys: [fs.readFileSync(hostPath)] }, client => {
     client.on("authentication", request => {
         if (request.method !== "publickey" || request.username !== "fixture" ||
             !expected.getPublicSSH().equals(request.key.data) ||
-            (request.signature && expected.verify(request.blob, request.signature) !== true)) {
+            (request.signature && expected.verify(request.blob, request.signature, request.hashAlgo) !== true)) {
             request.reject(["publickey"]);
             return;
         }

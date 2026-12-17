@@ -1,19 +1,62 @@
 # YubiKeyCodeSign
 
-macOS 菜单栏 Git 签名和 SSH 登录工具。可以只用 9A 登录指定主机，只用 9E 签署 Git 提交和标签，也可以同时使用两者。每次插入配对的 YubiKey 只需输入一次 PIV PIN。两项接管默认都关闭。
+macOS 菜单栏 Git 签名和 SSH 登录工具。在一把 YubiKey 上，**Git 签名和 SSH 登录各自可以绑定一个 PIV 槽位**。可以只用一项，也可以让两项使用不同的槽位或共用同一把密钥。两项接管默认都关闭。
 
-锁屏期间 Git 签名继续可用，SSH 登录默认暂停。授权期间，本机进程可以请求 Git 签名，也可以通过系统 SSH 向白名单中的主机发起登录。手动锁定、拔出钥匙或退出应用会结束授权。
+应用遵循每把密钥实际的 PIN 和触摸策略。接管期间，本机进程可以请求 Git 签名，也可以通过系统 SSH 向白名单中的主机发起登录。使用 PIN Never、Touch Never 的密钥时，钥匙无需本人在场即可签名。锁屏期间 SSH 登录默认暂停，Git 签名能否继续取决于密钥策略。
 
 ## 安装与使用
 
 1. 打开匹配 Mac 芯片的 `YubiKeyCodeSign-版本-架构.dmg`。如果正在试用旧版，先在它的钥匙菜单中点“退出”。把映像中的 **YubiKeyCodeSign** 拖到旁边的 **Applications（应用程序）**，弹出映像，再从“应用程序”打开软件。它运行在菜单栏。
-2. 初次使用时选“配对此钥匙…”，核对完整序列号和设备证书指纹。已配对的用户直接输入 PIV PIN。菜单顶部显示“已解锁”表示本次插入已获授权。配对设备和解锁都不要求槽位中已有密钥。
-3. **只用 SSH 登录**时，保持 Git 接管关闭，按下文步骤配对 9A 并配置白名单。9E 可以留空。
-4. **使用 Git 签名**时，勾选“Git 签名 → 解锁时接管 Git 签名”，选择“配对 9E 签名密钥…”并核对公钥指纹。用“复制 9E 公钥”取得公钥，在仓库中配置 SSH 签名并运行 `git commit -S`。是否默认签名仍由 `commit.gpgSign` 或 `tag.gpgSign` 决定。9A 可以留空。
+2. 解锁 Mac 并插入 YubiKey。应用自动检查新设备的 PIV 槽位。选择“配对此钥匙…”，核对完整序列号和设备证书指纹，点击“配对”。设备上还没有密钥也可以配对。
+3. 在自动打开的“管理密钥绑定”窗口中，为需要的功能选择槽位，核对完整的公钥指纹、算法、PIN 策略和触摸策略，点击“确认绑定”。也可以先关闭窗口，以后从菜单选择“管理密钥绑定…”。
+4. **使用 SSH 登录**时，勾选“SSH 登录 → 接管 SSH 登录”，按下文步骤登记公钥并配置服务器白名单。
+5. **使用 Git 签名**时，勾选“Git 签名 → 接管 Git 签名”。用同一子菜单中的“复制已绑定公钥”取得公钥，在仓库中配置 SSH 签名并运行 `git commit -S`。是否默认签名仍由 `commit.gpgSign` 或 `tag.gpgSign` 决定。
 
-需要两项功能时，分别完成上面两项设置即可。一级菜单显示各自的状态，子菜单中的勾选表示接管偏好。某个槽位缺少密钥、策略不兼容或公钥变更时，另一项服务仍可使用。在对应子菜单选择“重新检查 9A”或“重新检查 9E”，更换密钥后需重新确认该槽位的指纹。“锁定本次授权”同时结束两项授权，保留接管偏好。“通用设置 → 登录时启动”可让菜单栏应用在登录后运行。
+菜单顶部的“已连接”表示已识别配对设备。两项功能的实际状态分别显示在一级菜单中，子菜单中的勾选表示接管偏好。绑定或解绑会保留这些偏好。选择“暂停本次授权”可同时停止两项接管并清除本次 PIN 缓存。选择“恢复本次授权”会重新检查已开启的功能。“通用设置 → 登录时启动”可让菜单栏应用在登录后运行。
 
-升级后，应用继续识别旧版已配对的设备、9E 公钥和与原配对记录匹配的 9A 公钥。更换 YubiKey 后需重新确认新设备上要使用的密钥。
+## 选择和更换密钥
+
+应用会自动扫描新设备的 **9A、9C、9D、9E 和 82–95**（十六进制，共 24 个槽位）。管理密钥 9B 和证明密钥 F9 不在选择范围内。扫描只读取密钥元数据，无需 PIV PIN、触摸或试签名，也不要求槽位内有证书。应用不生成、移动或删除卡上密钥。
+
+已配对的钥匙再次插入时，应用只检查已开启功能的绑定。打开“管理密钥绑定…”或点击“重新扫描”可重新检查全部槽位。下拉列表显示槽位、算法、密钥来源、指纹摘要和策略。空槽位默认隐藏，可勾选“显示空槽位”。读取失败或不支持的密钥会标明原因，无法选用。卡内生成和外部导入的密钥均可使用，具体取决于设备和固件。
+
+同一公钥出现在多个槽位时，窗口会列出其他副本的槽号。请分别核对策略，更宽松的副本也能代表同一身份。应用只会使用明确选定的槽位，不会在副本之间自动切换。
+
+| PIV 密钥 | 复制的 SSH 公钥类型 | Git 签名和 SSH 登录支持的签名算法 |
+| --- | --- | --- |
+| Ed25519 | `ssh-ed25519` | `ssh-ed25519` |
+| ECDSA P-256 | `ecdsa-sha2-nistp256` | ECDSA 与 SHA-256 |
+| ECDSA P-384 | `ecdsa-sha2-nistp384` | ECDSA 与 SHA-384 |
+| RSA 2048、3072、4096 位 | `ssh-rsa` | `rsa-sha2-256`、`rsa-sha2-512` |
+
+RSA 仅接受 SHA-2 签名，拒绝旧式 SHA-1 请求。当前不支持 RSA 1024、X25519、ML-DSA、ML-KEM、生物识别策略 Match Once / Match Always，以及无法确认公钥或实际策略的槽位。应用不会根据槽位编号猜测策略。
+
+如需从命令行只读检查槽位，请只连接一把钥匙，运行 `/Applications/YubiKeyCodeSign.app/Contents/MacOS/yksign-agent --inspect`。它会验证设备并输出包含序列号、设备证书指纹和槽位信息的 JSON，不更改配对或绑定。
+
+### 换绑、解绑与升级
+
+- 绑定保存槽位号、公钥和两项策略。保存前会再次读取新选中的密钥。原槽位暂时无法读取时，可以保留原绑定，单独修改另一项。若两项共用同一把密钥，更换或撤销它可能同时影响两项功能。
+- 读卡器暂时不可用时，可在对应子菜单中重新检查已绑定的槽位，例如“重新检查 9C”。密钥或策略已变化时，需在“管理密钥绑定…”中重新选择并确认。应用不会自动信任同一槽位的新公钥。选择“解除绑定”并确认，只会移除该用途的绑定。
+- 更换 Git 公钥后，请同步更新仓库签名和验签设置。更换 SSH 登录公钥后，请在服务器上登记新公钥，并重新核对和保存白名单。
+- 应用一次只配对一把钥匙。确认替换设备会清除原设备的两项绑定。请在新设备上重新选择密钥。
+- 升级时，应用会读取旧版的设备记录，将有效的 Ed25519 公钥按旧版策略 PIN Once、Touch Never 恢复为 Git 签名用 9E、SSH 登录用 9A。旧版单独保存的登录记录必须与设备记录匹配。使用前仍会核对槽位。配对或保存绑定时才写入新格式。
+
+### PIN、触摸与锁屏
+
+同一把钥匙上的槽位共用 [PIV PIN](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-puk-mgmt-key.html)。每把密钥有各自的 [PIN 和触摸策略](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html)，两项要求同时生效。保存 SSH 白名单也要用登录密钥签名。
+
+| 策略 | 何时需要操作 |
+| --- | --- |
+| PIN Never | 使用这把密钥时无需输入或验证 PIV PIN。 |
+| PIN Once | 功能开启且密钥检查通过后，提示为本次连接输入一次 PIN。仅 Once 用途共享本次授权的加密缓存。取消后可在对应子菜单选择“输入 PIV PIN…”。 |
+| PIN Always | 每次签名都要输入 PIN。该次输入不会缓存，也不会使用 Once 的缓存。 |
+| Touch Never | 无需触摸。 |
+| Touch Always | 每次签名都要触摸。 |
+| Touch Cached | 由钥匙决定是否需要触摸，通常可复用约 15 秒内的触摸。请按钥匙提示操作。 |
+
+锁屏时不显示 PIN 或触摸提示。已经就绪的 Git 签名可继续使用 PIN Never 或已授权的 PIN Once 密钥。SSH 登录默认暂停，开启“锁屏时允许 SSH 登录”后也可使用这两种密钥。需要触摸时仍需触摸钥匙。**PIN Always 密钥在锁屏时无法签名**，包括已允许锁屏的 SSH 登录。预检失败时仍可能使用原有签名或登录方式。暂停本次授权、拔出钥匙、退出应用或签名服务重启都会结束本次授权。
+
+在菜单栏应用中，新增、替换或解除涉及 PIN Never 的绑定、替换含此类绑定的设备，以及使用 PIN Never 登录密钥保存白名单，都需要通过 Mac 身份验证。每次验证只用于对应的更改，设备或编辑会话失效后需重新操作。此检查只保护应用内的设置操作，不会为日常签名额外要求 Mac 身份验证，也无法阻止同一系统用户直接修改本地文件或通过其他软件使用钥匙。
 
 ## SSH 登录与 1Password 回退
 
@@ -21,15 +64,14 @@ macOS 菜单栏 Git 签名和 SSH 登录工具。可以只用 9A 登录指定主
 
 ### 准备钥匙和服务器
 
-1. 用 `ykman piv keys info 9a` 核对目标设备的 9A 槽。使用普通 Ed25519 密钥，策略为 PIN Once、Touch Never。密钥可以卡内生成，也可以导入。应用只读取槽位信息和请求签名，不写入或重置钥匙。
-2. **仅在确认目标 9A 没有密钥且决定新建时**，可用 `ykman piv keys generate --algorithm ED25519 --pin-policy ONCE --touch-policy NEVER 9a -` 在卡内生成密钥。已使用的槽位存在被覆盖的风险。请保留原有 1Password 登录方式或其他独立恢复途径。详见 [Yubico PIV 命令](https://docs.yubico.com/software/yubikey/tools/ykman/PIV_Commands.html)。
-3. 解锁应用，勾选“SSH 登录 → 解锁时接管 SSH 登录”，在同一子菜单中选择“配对 9A 登录密钥…”，核对并确认公钥指纹。更换 9A 后请重新核对并保存白名单。
-4. 选择“复制 9A 公钥”，将公钥作为**认证密钥**添加到目标账号，例如服务器的 `~/.ssh/authorized_keys` 或 Git 托管平台的 SSH 密钥设置。保留原来的公钥。先通过可信渠道核对服务器主机密钥，确保原有连接可用。
+1. 已有可用密钥时，直接在“管理密钥绑定…”中为 SSH 登录选择它，核对并确认公钥指纹。请保留原有 1Password 登录方式或其他独立恢复途径。
+2. 如果需要新建密钥，可使用 [Yubico PIV 命令](https://docs.yubico.com/software/yubikey/tools/ykman/PIV_Commands.html)。例如，先用 `ykman piv keys info 9a` 核对目标设备的 9A 槽。**仅在确认该槽位为空、设备支持 Ed25519 且决定新建时**，才运行 `ykman piv keys generate --algorithm ED25519 --pin-policy ONCE --touch-policy NEVER 9a -`。这会写入钥匙，可能覆盖原有密钥。请按自己的需求选择槽位和策略，生成后重新扫描并绑定。
+3. 选择“SSH 登录 → 复制已绑定公钥”，将公钥作为**认证密钥**添加到目标账号，例如服务器的 `~/.ssh/authorized_keys` 或 Git 托管平台的 SSH 密钥设置。保留原来的公钥。先通过可信渠道核对服务器主机密钥，确保原有连接可用。
 
 ### 服务器白名单和 OpenSSH 配置
 
-1. 解锁已配对的 YubiKey，打开“SSH 登录 → 服务器白名单…”。名单为空时选择“添加白名单主机…”。每行只填一个平时传给 `ssh` 的域名或 SSH 别名。最多 16 个，精确匹配，不支持通配符。仅登记已接受 9A 公钥的主机。
-2. 点击“保存”。从带服务器指纹的旧版升级时，应用会自动提取并合并旧名单中的主机名。即使无需修改，也请核对后点击一次“保存”。在此之前，连接会沿用原 SSH 配置。已设置 Include 的用户无需重新编辑 SSH 配置。
+1. 解锁 Mac，勾选“SSH 登录 → 接管 SSH 登录”，按提示完成授权。打开“SSH 登录 → 服务器白名单…”。名单为空时选择“添加白名单主机…”。每行只填一个平时传给 `ssh` 的域名或 SSH 别名。最多 16 个，精确匹配，不支持通配符。仅登记已接受登录公钥的主机。
+2. 点击“保存”，按登录密钥的策略完成授权。从带服务器指纹的旧版升级时，应用会从已验签的旧名单中提取并合并主机名。更换登录公钥后，如果服务还保有原公钥且能验证旧名单，也会预填主机名。请核对后重新保存，无法验证时需重新填写。在此之前，连接沿用原 SSH 配置。已设置 Include 的用户无需重新编辑 SSH 配置。
 3. 首次使用时，将应用安装到 `/Applications/YubiKeyCodeSign.app`，选择“SSH 登录 → 复制 SSH 配置”。手动将以下一行放在 `~/.ssh/config` 开头，保留原有的 `Host`、`IdentityAgent` 和 `IdentityFile` 等设置。如果以前直接粘贴了 `Match originalhost … exec` 片段，用这一行替换旧片段，包含末尾的 `Match all`。
 
 ```sshconfig
@@ -42,12 +84,12 @@ Include "~/Library/Application Support/YubiKeyCodeSign/ssh-login.conf"
 github.com
 ```
 
-应用只在用户保存时写入自己的 `ssh-login.conf`，不会改写 `~/.ssh/config`、全局 `SSH_AUTH_SOCK`、`known_hosts` 或 1Password 设置。[OpenSSH](https://man.openbsd.org/ssh_config.5#Match) 优先采用最先匹配的 `IdentityAgent`。新连接先由 `Match originalhost` 匹配别名，再运行 `yksign-agent --login-ready` 检查该别名对应的 socket 和已配对的 9A 身份。探测不会签名、提交 PIN 或占用读卡器。
+应用只在用户保存时写入自己的 `ssh-login.conf`，不会改写 `~/.ssh/config`、全局 `SSH_AUTH_SOCK`、`known_hosts` 或 1Password 设置。[OpenSSH](https://man.openbsd.org/ssh_config.5#Match) 优先采用最先匹配的 `IdentityAgent`。新连接先由 `Match originalhost` 匹配别名，再运行 `yksign-agent --login-ready` 检查该别名对应的 socket、`login.pub` 和服务列出的登录公钥。探测不会签名、提交 PIN 或占用读卡器。
 
 | 建立新连接时的状态 | 认证方式 |
 | --- | --- |
-| 别名已登记，9A 可用 | 选择对应的 agent 和 `login.pub`，关闭转发和交互提示 |
-| 名单为空、别名未登记、没插钥匙、未解锁、关闭接管、应用退出或探测失败 | 沿用该主机原有设置，包括 1Password 的授权提示和原有密钥文件 |
+| 别名已登记，登录密钥通过预检 | 选择对应的 agent 和 `login.pub`，关闭 agent 转发和 OpenSSH 交互提示。应用仍可提示输入 PIN 或触摸 |
+| 名单为空或待确认、别名未登记、没插钥匙、未完成 Once 授权、暂停或关闭接管、应用退出或探测失败 | 沿用该主机原有设置，包括 1Password 的授权提示和原有密钥文件 |
 | OpenSSH 拒绝服务器的主机密钥 | 连接终止。请按原有 SSH 信任策略核实服务器身份 |
 
 原配置中已有的 `IdentityFile` 会累加，命令行参数也可能覆盖配置。用以下只读命令对比开启和关闭接管时的实际选择，将主机名替换为自己的别名。
@@ -56,35 +98,45 @@ github.com
 ssh -G -T github.com | grep -E '^(hostname|port|identityagent|identityfile|identitiesonly|batchmode|forwardagent) '
 ```
 
-回退发生在**建立连接前**。探测完成后拔出设备、读卡器繁忙、服务器拒绝公钥或要求交互式 MFA 时，本次登录可能失败。可关闭 SSH 接管再建立新连接。移除 Include 即可撤销配置。已建立的连接及其复用会话不会因拔出钥匙而断开。
+回退发生在**建立连接前**。探测完成后取消授权、触摸超时、拔出设备、读卡器繁忙、服务器拒绝公钥或要求交互式 MFA 时，本次登录可能失败。应用不会在同一连接中切换到 1Password。可关闭 SSH 接管再建立新连接。移除 Include 即可撤销配置。已建立的连接及其复用会话不会因拔出钥匙而断开。
 
 ### SSH 登录授权范围
 
-- 编辑白名单要求配对的钥匙已解锁、9A 已确认且 Mac 处于解锁状态。拔出设备、手动锁定、锁屏或重新检查 9A 后，编辑窗口关闭，之前的授权失效。即使允许锁屏登录，锁屏时也不能修改名单。
-- 服务用 9A 签署带专用标识的白名单摘要，加载时验证签名和生成的配置。篡改内容或更换 9A 会导致服务拒绝加载，需重新核对并保存。该签名保护应用接受的名单，无法阻止同一系统用户自行改写 SSH 配置、删除文件或恢复同一密钥签过的旧版本。OpenSSH 会独立读取 Include，请像保护 `~/.ssh/config` 一样保护该文件。
+- 编辑白名单要求登录密钥已就绪且 Mac 处于解锁状态。拔出设备、暂停本次授权、锁屏或重新检查登录密钥后，编辑窗口关闭，之前的编辑授权失效。即使允许锁屏登录，锁屏时也不能修改名单。
+- 服务用登录密钥签署带专用标识的白名单摘要，加载时验证签名和生成的配置。RSA 登录密钥固定使用 `rsa-sha2-512` 签署白名单。该签名保护应用接受的名单，无法阻止同一系统用户自行改写 SSH 配置、删除文件或恢复同一密钥签过的旧版本。OpenSSH 会独立读取 Include，请像保护 `~/.ssh/config` 一样保护该文件。
 - 登录 socket 仅接受与当前连接绑定的 SSH 用户认证请求。需要支持 [OpenSSH 会话绑定](https://www.openssh.org/agent-restrict.html) 的客户端。支持普通公钥认证和 hostbound 认证，服务器主机密钥支持 Ed25519、ECDSA NIST P-256/384/521、使用 SHA-2 签名的 RSA 2048/3072/4096。当前不支持主机证书或 agent 转发。
 - 服务只为通过白名单探测的系统 `/usr/bin/ssh` 进程开放一次对应主机的 agent 连接。它通过本地 socket 获取进程身份，核对发起探测的 SSH 进程和实际访问 agent 的进程。探测授权在 60 秒后失效。直接连接 socket 或在其他进程中复用探测结果无法请求签名。其他 SSH 实现或无法确认进程身份时沿用原配置。
-- 域名白名单决定哪个 SSH 别名启用 9A。[服务器身份校验](https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking) 由 OpenSSH 和原有的 `known_hosts` 负责。应用不再固定服务器指纹。别名可以通过 `HostName` 等选项指向其他目的地，拥有本机账户权限的进程也能使用自己的 SSH 配置。请保护 SSH 配置及其信任设置。
-- “锁屏时允许 SSH 登录”默认关闭。打开后，锁屏期间可继续新建连接。该选项不控制 1Password 的授权行为。菜单中的“本次 SSH 签名记录…”仅在内存中保存最近 20 条签名结果、远程用户名和 SSH 别名，重新检查或结束授权时清空。签名成功后服务器仍需决定是否准许登录。
+- 域名白名单决定哪些 SSH 别名使用已绑定的登录密钥。[服务器身份校验](https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking) 由 OpenSSH 和原有的 `known_hosts` 负责。应用不再固定服务器指纹。别名可以通过 `HostName` 等选项指向其他目的地，拥有本机账户权限的进程也能使用自己的 SSH 配置。请保护 SSH 配置及其信任设置。
+- “锁屏时允许 SSH 登录”只控制本应用，不控制 1Password 的授权行为。菜单中的“本次 SSH 签名记录…”仅在内存中保存最近 20 条签名结果、远程用户名和 SSH 别名，重新检查登录密钥或结束授权时清空。签名成功后服务器仍需决定是否准许登录。
 
 ## Git 配置如何接管和恢复
 
-开启 Git 接管、解锁且已配对的 9E 可用时，服务启动 Git 签名接口，向用户的全局 Git 配置加入一条 `include.path`。它指向安装包中的 `Contents/Resources/git-signing.inc`，后者读取当前用户的私有配置片段。片段只设置 `gpg.ssh.program`。关闭 Git 接管、锁定、拔出或正常退出时，服务停止该接口，撤下片段并清理自己添加的引用。在原位置移走应用后，Git 会跳过缺失的包含文件。
+开启 Git 接管且已绑定的签名密钥就绪时，服务启动 Git 签名接口，向用户的全局 Git 配置加入一条 `include.path`。它指向安装包中的 `Contents/Resources/git-signing.inc`，后者读取当前用户的私有配置片段。片段只设置 `gpg.ssh.program`。关闭 Git 接管、解除 Git 绑定、暂停本次授权、拔出钥匙或正常退出时，服务停止该接口，撤下片段并清理自己添加的引用。移走应用后，Git 会跳过缺失的包含文件。
 
-`gpg.format` 和 `user.signingkey` 始终由 Git 按原有优先级读取。OpenPGP 和 X.509 仓库继续使用各自的签名程序。要在某个仓库使用 YubiKey，可以按下面的示例配置，并将路径换成自己保存的 9E 公钥文件。
+`gpg.format` 和 `user.signingkey` 始终由 Git 按原有优先级读取。OpenPGP 和 X.509 仓库继续使用各自的签名程序。要在某个仓库使用 YubiKey，可以按下面的示例配置，并将路径换成自己保存的 Git 签名公钥文件。
 
 ```sh
 git config --local gpg.format ssh
-git config --local user.signingkey ~/.ssh/yubikey-9e.pub
+git config --local user.signingkey ~/.ssh/yubikey-git.pub
 ```
 
 也可以使用 Git 支持的内联公钥，或由 `gpg.ssh.defaultKeyCommand` 动态选钥。仓库或 worktree 单独指定的 `gpg.ssh.program` 优先于应用的全局配置片段。
 
-如果菜单进程或服务单独中断，另一方会尝试清理。突然断电可能留下活动片段。如果重启后 Git 先于 App 使用了片段中的 SSH 签名程序，签名入口会检查服务实例锁，清理失效的接管并提示重新提交。硬件签名失败时，入口把 Git 的原始参数交给原 SSH 签名程序，由它使用本次请求的密钥签名。原程序拒绝签名时，Git 会报告失败。
+### 签名前的预检和回退
+
+**自动回退只发生在尝试硬件签名之前。** Git 调用应用的签名入口 `git-ssh-sign`（Helper）时，Helper 先比较 Git 请求的公钥与当前接管的公钥，再查询签名服务是否列出了这把密钥。预检只查询公开身份，不占用读卡器。
+
+| 情况 | 本次操作 |
+| --- | --- |
+| 接管已撤下 | Git 沿用自己的签名配置。 |
+| 请求参数不支持、公钥不匹配或无法读取、签名服务不可达或未列出该公钥、输入文件无法打开或目标 `.sig` 已存在 | Helper 将 Git 的原始参数交给原 SSH 签名程序。能否签成由该程序及其可用密钥决定。 |
+| 预检通过，开始尝试硬件签名 | 按密钥策略授权。取消、PIN 错误、触摸超时、读卡器繁忙、拔出钥匙或签名输出失败都会使本次签名失败，不会改用其他程序重签。 |
+
+如果菜单进程或服务单独中断，另一方会尝试清理。突然断电可能留下活动片段。如果重启后 Git 先于应用使用了片段中的 SSH 签名程序，签名入口会检查服务实例锁，清理失效的接管并提示重新提交。
 
 ### 从旧版迁移
 
-旧版菜单复制的命令会直接设置 `gpg.ssh.program`，旧程序没有保存被覆盖的值。先在常用仓库查看设置及其来源：
+旧版菜单复制的命令会直接设置 `gpg.ssh.program`，旧程序没有保存被覆盖的值。先在常用仓库运行以下命令，查看设置及其来源。
 
 ```sh
 git config --show-origin --get-all gpg.ssh.program
@@ -98,11 +150,11 @@ git config --show-origin --get user.signingkey
 git config --global --fixed-value --unset-all gpg.ssh.program '/旧安装路径/YubiKeyCodeSign.app/Contents/MacOS/git-ssh-sign'
 ```
 
-若原来使用 1Password，可将该项设回 `/Applications/1Password.app/Contents/MacOS/op-ssh-sign`。以前为测试修改过仓库的格式、密钥或签名程序时，也请按实际用途恢复。直接配置旧式入口的 SSH 用户仍可沿用原来的 1Password 回退行为。
+若原来使用 1Password，可将该项设回 `/Applications/1Password.app/Contents/MacOS/op-ssh-sign`。以前为测试修改过仓库的格式、密钥或签名程序时，也请按实际用途恢复。仍直接配置旧式入口时，Helper 会在需要转交时选择 1Password。
 
 ## 查看本次签名会使用什么
 
-在实际提交的仓库和执行环境中运行：
+在实际提交的仓库和执行环境中运行以下命令。
 
 ```sh
 helper=/Applications/YubiKeyCodeSign.app/Contents/MacOS/git-ssh-sign
@@ -110,9 +162,11 @@ helper=/Applications/YubiKeyCodeSign.app/Contents/MacOS/git-ssh-sign
 "$helper" --recent
 ```
 
-`--diagnose` 只读检查 Git 的设置、公钥和签名 socket。`--recent` 与菜单的“Git 签名 → 最近 Git 签名记录…”显示当前用户最近 20 条 Helper 记录，最新在上。转交记录指 Helper 已选择原 SSH 程序，最后是否签成由该程序决定。接管撤下后直接走原程序的提交，不经过 Helper。记录保存在当前用户的私有临时目录中；执行环境限制写入时，可用 `YKSIGN_TRACE=1` 在直接调用 Helper 时查看标准错误输出。
+`--diagnose` 只读检查 Git 的设置、公钥和签名 socket，不发起签名。它显示的是预检结果，实际签名时仍要核对钥匙和授权。动态选钥时，需等 Git 发出实际请求才能确定使用的公钥。
 
-要用 Git 验证 SSH 签名，请将配对的 9E 公钥和签名身份加入仓库信任的 `gpg.ssh.allowedSignersFile`，再运行 `git verify-commit HEAD`。在专用测试仓库，也可用临时信任文件核对刚签的提交。以下命令在菜单显示 Git 签名“已接管”时运行：
+`--recent` 与菜单的“Git 签名 → 最近 Git 签名记录…”显示当前用户最近 20 条 Helper 记录，最新在上。转交记录表示 Helper 已选择原 SSH 程序。接管撤下后直接走原程序的提交，不经过 Helper。记录保存在当前用户的私有临时目录中。执行环境限制写入时，可用 `YKSIGN_TRACE=1` 在直接调用 Helper 时查看标准错误输出。
+
+要用 Git 验证 SSH 签名，请将已绑定的 Git 签名公钥和签名身份加入仓库信任的 `gpg.ssh.allowedSignersFile`，再运行 `git verify-commit HEAD`。在专用测试仓库，也可用临时信任文件核对刚签的提交。请在菜单显示 Git 签名“已接管”时运行以下命令。
 
 ```sh
 pub="/private/tmp/io.ninzero.YubiKeyCodeSign.$(id -u)/active.pub"
@@ -123,27 +177,27 @@ git -c "gpg.ssh.allowedSignersFile=$allowed" verify-commit HEAD
 
 ## 运行条件
 
-- 带 Secure Enclave 的 Mac，macOS 13 或更新版本。此前的真机测试使用 macOS 15.8.3 和固件为 5.8.0 的 YubiKey 5C Nano。
-- 允许 USB 智能卡访问且支持 SCP11b 的 YubiKey。所用槽位需使用普通 Ed25519 密钥，策略为 PIN Once、Touch Never。卡内生成和导入的密钥均可配对。配对两个槽位时须使用不同的密钥。
+- macOS 13 或更新版本。需要输入 PIV PIN 的密钥还要求 Mac 配备 Secure Enclave。旧版的真机测试使用 macOS 15.8.3 和固件为 5.8.0 的 YubiKey 5C Nano。
+- 允许 USB 智能卡访问、支持 SCP11b 且能读取 PIV 槽位元数据的 YubiKey。应用支持的密钥和策略见上文。
 - 签名服务使用 Yubico Swift SDK 和 macOS 系统框架，安装包包含所需的 Swift 代码。原签名程序及其密钥需在使用回退的执行环境中可用。
 - 运行 Git 的 Coding Agent 需要获准访问当前用户的本地签名 socket。本机实测中，默认命令沙箱拒绝了该连接，经授权的执行环境完成了签名。
 - 多把 YubiKey 同时连接且 USB 信息无法对应到配对序列号时，菜单会提示只保留目标钥匙。
 
-## 授权与回退
+## 授权与安全边界
 
-同一把钥匙上的 9A 和 9E 共用 [PIV PIN](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-puk-mgmt-key.html)。每把密钥有各自的 [PIN 和触摸策略](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html)。应用只检查已开启功能对应的槽位，首次使用时需单独确认公钥指纹。
+菜单栏界面和智能卡操作在不同进程。签名服务以固定的 Yubico 信任根验证安全域设备证书链，建立 SCP11b 通道，核对配对的设备证书指纹和序列号。每次签名前，服务重新读取本次所用槽位的公钥及策略，签名后在本机验签。Git 专用的 `agent.sock` 仅接受已绑定的 Git 公钥和 `git` 命名空间的 SSHSIG 签名请求。与 SSH 登录共用密钥时，两项用途仍分别检查请求格式和授权。Git 的 SSH 验签命令由系统 `ssh-keygen` 执行。
 
-菜单栏界面和智能卡操作在不同进程。签名服务以固定的 Yubico 信任根验证安全域设备证书链，建立 SCP11b 通道，核对配对的设备证书指纹和序列号，并为本次连接创建 Secure Enclave 临时密钥。菜单栏使用其公钥加密 PIN，清空并关闭输入窗口后，经控制管道传送密文。后台仅在验证 PIN 时解密，授权期间保留密文与临时密钥引用。输入控件、系统加密 API 及 Yubico SDK 验证调用会短暂使用明文，Swift 和这些框架无法保证逐份擦除所有内部副本。
+每次提示输入 PIN 时，服务创建 Secure Enclave 临时密钥。菜单栏使用其公钥加密 PIN，清空并关闭输入窗口后，经控制管道传送密文。后台仅在验证 PIN 时解密。只有 Once 授权会跨请求保留密文与临时密钥引用。输入控件、系统加密 API 及 Yubico SDK 验证调用会短暂使用明文，Swift 和这些框架无法保证逐份擦除所有内部副本。
 
-识别钥匙、提交 PIN 和每次签名各自短暂打开读卡器。等你输入 PIN、列出 SSH 公钥或等待 Git 签名时，读卡器可供 `ykman piv info` 等命令使用。每个智能卡会话都启用 CryptoTokenKit 的敏感模式，在交还读卡器时复位卡片。后台继续监听同一次 USB 插入，直到拔出、实例更换、手动锁定、退出应用或签名服务重启。物理拔插完全被系统漏报且 USB 实例未变时，软件可能继续沿用原授权。
+每次释放读卡器时，服务通过 CryptoTokenKit 的敏感模式复位卡片。因此 PIN Once 密钥在新会话签名前仍需验证 PIN。仅当剩余尝试次数至少为两次时，服务才会自动提交一次缓存的 PIN。仅剩一次时需手动输入。PIN 错误或剩余次数不足会清除共享的 Once 缓存。服务不会因签名失败或触摸超时自动重试 PIN。
 
-每次签名前，服务在新建的 SCP11b 通道上核对配对设备和本次所用槽位的公钥及策略。Git 签名只检查 9E，SSH 登录和白名单签名只检查 9A。卡片要求 PIN 且至少还剩两次尝试时，服务自动验证一次本次授权保存的 PIN。PIN 错误或剩余尝试次数不足时，两个槽位的授权一起结束。两类签名请求按顺序访问读卡器，最多等待三秒，包括排队时间。读卡器暂不可用时，Git 本次请求走原 SSH 签名程序，SSH 登录本次签名失败，当前授权仍可用于后续请求。
-
-Git 专用的 `agent.sock` 仅接受配对的 9E 公钥和 `git` 命名空间的 SSHSIG 请求。签名期间，拥有此接口访问权的本机进程可请求 Git 签名。验签由系统 `ssh-keygen` 完成。回退遵循用户原签名程序的授权规则。两边均不可用时，Git 提交失败。
+等待输入 PIN 或列出公钥时不占用读卡器。需要用户操作的请求依次提示，PIN 输入窗口最多等待 60 秒。申请读卡器的等待上限为 3 秒，包含排队时间。签名期间等待触摸会占用读卡器，超时由钥匙控制。取消时卡上操作可能已在进行，服务会丢弃迟到的结果。后台监听 USB 实例变化，物理拔插完全被系统漏报且 USB 实例未变时，软件可能继续沿用原授权。
 
 ## 从源码构建
 
-构建需要支持 Swift 6.2 或更新版本的 Xcode 工具链，以及用于检出应用图标的 Git LFS。先在开发机安装 Git LFS，再在克隆的仓库中运行以下命令。
+构建需要支持 Swift 6.2 或更新版本的 Xcode 工具链，以及用于检出应用图标的 Git LFS。单元测试使用完整版 Xcode 随附的 XCTest。安装并打开 Xcode 完成首次设置后，如果当前终端仍指向 Command Line Tools，可以运行 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`，再用 `xcrun --find xctest` 确认路径。
+
+安装 Git LFS 后，在克隆的仓库中运行以下命令。
 
 ```sh
 git lfs install --local
@@ -152,7 +206,7 @@ swift test --disable-automatic-resolution
 ./build.sh --dmg
 ```
 
-SwiftPM 按 `Package.resolved` 下载依赖。测试使用模拟读卡器、临时 SSH 密钥和独立的 agent，覆盖单槽位访问、配对记录迁移、签名与验签、回退、设备选择、签名请求格式和 PIN 密文传递。锁屏唤醒和物理拔插需要在目标 Mac 上用实体钥匙验收。
+SwiftPM 按 `Package.resolved` 下载依赖。测试使用模拟读卡器、临时 SSH 密钥和独立的 agent，覆盖槽位选择与共享、配对记录迁移、签名与验签、预检与回退、设备选择、授权提示和 PIN 密文传递。不同固件和密钥策略的实际交互、锁屏唤醒和物理拔插需要在目标 Mac 上用实体钥匙验收。
 
 可选的 OpenSSH 集成测试使用 Node.js 和 `ssh2` 模块。运行 `swift test` 时将 `YKSIGN_TEST_NODE` 设为 Node 可执行文件的绝对路径，`NODE_PATH` 设为包含 `ssh2` 的模块目录。测试使用 `ProxyCommand` 管道和临时密钥验证登录与备用 agent 回退，不监听网络端口。
 

@@ -92,7 +92,7 @@ package struct LoginHostList: Equatable, Sendable {
     package var text: String { routes.map(\.host).joined(separator: "\n") }
 
     package func snippet(fingerprint: String) throws -> String {
-        guard LoginSettings.validFingerprint(fingerprint) else { throw ServiceError("无效的 9A 指纹。") }
+        guard LoginSettings.validFingerprint(fingerprint) else { throw ServiceError("无效的登录密钥指纹。") }
         let helper = "/Applications/YubiKeyCodeSign.app/Contents/MacOS/yksign-agent"
         let path = "/private/tmp/io.ninzero.YubiKeyCodeSign.%i"
         return routes.map { route in

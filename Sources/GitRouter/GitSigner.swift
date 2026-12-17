@@ -1,5 +1,4 @@
 import SigningShared
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -47,41 +46,27 @@ private func belongsToUser(_ url: URL, kind: mode_t) -> Bool {
     return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == kind && info.st_uid == getuid()
 }
 
-private struct PublicIdentity: Equatable {
-    let blob: Data
-    let algorithm: String
-    var fingerprint: String {
-        "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
-    }
-
-    init?(_ text: String) {
-        guard let line = text.split(whereSeparator: \.isNewline).first else { return nil }
-        let words = line.split(whereSeparator: \.isWhitespace)
-        guard words.count >= 2, words[0].utf8.count < 128,
-              let decoded = Data(base64Encoded: String(words[1])) else { return nil }
-        let prefix = Data([0, 0, 0, UInt8(words[0].utf8.count)] + words[0].utf8)
-        guard decoded.count > prefix.count, decoded.starts(with: prefix) else { return nil }
-        blob = decoded
-        algorithm = String(words[0])
-    }
+private extension SSHKey {
+    var fingerprint: String { LoginSettings.fingerprint(blob) }
 
     static func fromFile(_ path: String) -> Self? {
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              let data = try? file.read(upToCount: 16_384), let text = String(data: data, encoding: .utf8) else { return nil }
-        return Self(text)
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, (1...16_384).contains(info.st_size),
+              let data = try? file.read(upToCount: 16_385), data.count == info.st_size,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return Self(line: text)
     }
 }
 
 private struct HardwareRoute {
-    let requested: PublicIdentity?
-    let active: PublicIdentity?
+    let requested: SSHKey?
+    let active: SSHKey?
     let issue: SigningReason?
 
-    init(requested: PublicIdentity?, runtime: URL) {
+    init(requested: SSHKey?, runtime: URL) {
         self.requested = requested
         guard SigningHistory.isPrivateDirectory(runtime) else {
             active = nil
@@ -89,8 +74,8 @@ private struct HardwareRoute {
             return
         }
         let identity = runtime.appendingPathComponent("active.pub")
-        active = belongsToUser(identity, kind: S_IFREG) ? PublicIdentity.fromFile(identity.path) : nil
-        guard let active, active.algorithm == "ssh-ed25519",
+        active = belongsToUser(identity, kind: S_IFREG) ? SSHKey.fromFile(identity.path) : nil
+        guard let active,
               belongsToUser(runtime.appendingPathComponent("agent.sock"), kind: S_IFSOCK) else {
             issue = .noSession
             return
@@ -108,23 +93,18 @@ private func agentEnvironment(_ runtime: URL) -> [String: String] {
 }
 
 // List identities without requesting a signature, including when diagnosing socket access.
-private func checkAgent(_ runtime: URL, expected: PublicIdentity?) -> SigningReason? {
-    let command = Process()
-    command.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
-    command.arguments = ["-L"]
-    command.environment = agentEnvironment(runtime)
-    command.standardInput = FileHandle.nullDevice
-    command.standardError = FileHandle.nullDevice
-    let output = Pipe()
-    command.standardOutput = output
-    do { try command.run() } catch { return .agentUnreachable }
-    let keys = output.fileHandleForReading.readDataToEndOfFile()
-    command.waitUntilExit()
-    if command.terminationStatus == 2 { return .agentUnreachable }
-    guard command.terminationStatus == 0, let expected,
-          String(decoding: keys, as: UTF8.self).split(whereSeparator: \.isNewline)
-            .contains(where: { PublicIdentity(String($0)) == expected }) else { return .agentRefused }
-    return nil
+private func checkAgent(_ runtime: URL, expected: SSHKey?) -> SigningReason? {
+    let socket = runtime.appendingPathComponent("agent.sock").path
+    guard let response = SSHAgentSocket.identities(at: socket) else { return .agentUnreachable }
+    var reader = SSHWire.Reader(bytes: response)
+    guard let expected, reader.bytes.popFirst() == 12, let count = reader.word(),
+          count <= reader.bytes.count / 8 else { return .agentRefused }
+    var found = false
+    for _ in 0..<count {
+        guard let blob = reader.field(), reader.field() != nil else { return .agentRefused }
+        if blob == expected.blob { found = true }
+    }
+    return found && reader.bytes.isEmpty ? nil : .agentRefused
 }
 
 private func signWithHardware(_ request: Request, source: FileHandle, runtime: URL) -> Data? {
@@ -155,19 +135,6 @@ private func publish(_ signature: Data, nextTo input: String) throws {
     try file.write(contentsOf: signature)
     try file.close()
     guard link(temp, target.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-}
-
-private func rewindableInput() throws -> FileHandle {
-    var pattern = Array(FileManager.default.temporaryDirectory.appendingPathComponent("yksign.XXXXXXXX").path.utf8CString)
-    let fd = mkstemp(&pattern)
-    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    unlink(pattern)
-    let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    while let data = try FileHandle.standardInput.read(upToCount: 65536), !data.isEmpty {
-        try input.write(contentsOf: data)
-    }
-    try input.seek(toOffset: 0)
-    return input
 }
 
 package enum GitSigner {
@@ -202,24 +169,24 @@ package enum GitSigner {
         if URL(fileURLWithPath: program).resolvingSymlinksInPath() != executable {
             print("当前 Git 配置有其他签名入口。以下预检适用于直接调用本 Helper 的 SSH 签名请求。")
         }
-        var requested: PublicIdentity?
+        var requested: SSHKey?
         let configuredKey = gitValue(["config", "--get", "user.signingkey"])
         if let setting = configuredKey {
             if setting.hasPrefix("key::") {
-                requested = PublicIdentity(String(setting.dropFirst(5)))
-            } else if let literal = PublicIdentity(setting) {
+                requested = SSHKey(line: String(setting.dropFirst(5)))
+            } else if let literal = SSHKey(line: setting) {
                 requested = literal
             } else {
                 let path = (setting as NSString).expandingTildeInPath
                 let base = URL(fileURLWithPath: root ?? FileManager.default.currentDirectoryPath, isDirectory: true)
-                requested = PublicIdentity.fromFile(URL(fileURLWithPath: path, relativeTo: base).path)
+                requested = SSHKey.fromFile(URL(fileURLWithPath: path, relativeTo: base).path)
             }
         } else {
             print("未设置 user.signingkey。Git 在提交时选择的动态公钥可在签名记录中查看。")
         }
         let route = HardwareRoute(requested: requested, runtime: runtime)
         print("Git 请求公钥  " + (requested?.fingerprint ?? "未知"))
-        print("已解锁的 9E   " + (route.active?.fingerprint ?? "无"))
+        print("接管中的公钥  " + (route.active?.fingerprint ?? "无"))
         if configuredKey == nil && route.issue != .noSession {
             print("需要实际签名请求才能确定路由。")
         } else if let issue = route.issue ?? checkAgent(runtime, expected: requested) {
@@ -228,7 +195,7 @@ package enum GitSigner {
                 print("预计转交 " + fallback.program + " · " + issue.explanation)
             }
         } else {
-            print("预计使用 YubiKey · 签名服务已列出匹配的 9E 公钥")
+            print("预计使用 YubiKey · 签名服务已列出匹配的 Git 签名公钥")
         }
     }
 
@@ -258,7 +225,7 @@ package enum GitSigner {
             }
             try SSHFallback(profile: config.profile).run(args)
         }
-        let route = HardwareRoute(requested: PublicIdentity.fromFile(request.key), runtime: runtime)
+        let route = HardwareRoute(requested: SSHKey.fromFile(request.key), runtime: runtime)
         func record(_ reason: SigningReason) {
             SigningHistory.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint, in: runtime)
         }
@@ -267,31 +234,28 @@ package enum GitSigner {
             do { try SSHFallback(profile: config.profile).run(args) }
             catch { record(.fallbackUnavailable); throw error }
         }
-        if let issue = route.issue { try useFallback(issue) }
+        // The agent protocol cannot distinguish an explicit refusal, an ambiguous
+        // transport error and an expired touch. Only hand off before asking to sign.
+        if let issue = route.issue ?? checkAgent(runtime, expected: route.requested) { try useFallback(issue) }
+        let source: FileHandle
         if let input = request.input {
             if FileManager.default.fileExists(atPath: input + ".sig") { try useFallback(.signatureExists) }
-            guard let source = FileHandle(forReadingAtPath: input) else { try useFallback(.inputUnavailable) }
-            if let signature = signWithHardware(request, source: source, runtime: runtime) {
-                do { try publish(signature, nextTo: input) }
-                catch { record(.outputFailed); throw error }
-                record(.signed)
-                return
-            }
+            guard let file = FileHandle(forReadingAtPath: input) else { try useFallback(.inputUnavailable) }
+            source = file
         } else {
-            do {
-                let source = try rewindableInput()
-                if let signature = signWithHardware(request, source: source, runtime: runtime) {
-                    try FileHandle.standardOutput.write(contentsOf: signature)
-                    record(.signed)
-                    return
-                }
-                try source.seek(toOffset: 0)
-                guard dup2(source.fileDescriptor, STDIN_FILENO) >= 0 else { throw POSIXError(.EIO) }
-            } catch {
-                record(.outputFailed)
-                throw error
-            }
+            source = .standardInput
         }
-        try useFallback(checkAgent(runtime, expected: route.requested) ?? .agentRefused)
+        guard let signature = signWithHardware(request, source: source, runtime: runtime) else {
+            record(.hardwareFailed)
+            throw ServiceError(SigningReason.hardwareFailed.explanation)
+        }
+        do {
+            if let input = request.input { try publish(signature, nextTo: input) }
+            else { try FileHandle.standardOutput.write(contentsOf: signature) }
+            record(.signed)
+        } catch {
+            record(.outputFailed)
+            throw error
+        }
     }
 }

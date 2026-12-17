@@ -43,16 +43,10 @@ enum ServiceMain {
                     until: .now.advanced(by: CardConnection.acquisitionTimeout), checkAttachment: {
                         guard usb.present else { throw ReaderNotReady() }
                     }) { card in
-                        var details = ["已验证设备证书和 SCP11b 通道。"]
-                        for slot in [KeySlot.git, .login] {
-                            do {
-                                let key = try await card.signingSlot(slot).sshKey
-                                details.append("\(slot.rawValue) \(LoginSettings.fingerprint(key))")
-                            } catch let error as SlotError { details.append(error.localizedDescription) }
-                        }
+                        let slots = try await card.inventory()
                         let device = card.identity.pairing
-                        return ServiceStatus("inspect", message: details.joined(separator: " "),
-                                             serial: device.serial, certificate: device.certificate)
+                        return ServiceStatus("inspect", message: "已验证设备证书和 SCP11b 通道。",
+                                             serial: device.serial, certificate: device.certificate, slots: slots)
                     }
                 SigningService.emit(inspection)
                 return

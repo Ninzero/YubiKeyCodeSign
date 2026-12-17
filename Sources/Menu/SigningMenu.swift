@@ -14,17 +14,21 @@ extension ServiceStatus {
         case "starting": "正在连接"
         case "absent": "待插入"
         case "candidate": "待配对"
-        case "pin": "待解锁"
+        case "paused": "已暂停"
         case "error": "服务离线"
         default: "暂不可用"
         }
     }
 
-    private func slotSummary(_ slot: KeySlot) -> String? {
+    private func slotSummary(_ purpose: KeyPurpose) -> String? {
         if let pending { return pending }
-        switch self[slot] {
+        if let interaction, interaction.purpose == purpose {
+            return interaction.sealingKey == nil ? "等待触摸" : "等待输入 PIN"
+        }
+        switch self[purpose] {
         case nil, .checking: return "正在检查"
-        case .unpaired: return "\(slot.rawValue) 待配对"
+        case .unbound: return "待绑定"
+        case .needsPIN: return "待输入 PIN"
         case .keyError(let message): return message
         case .failed: return "暂不可用"
         case .paired: return nil
@@ -35,6 +39,7 @@ extension ServiceStatus {
         if gitError != nil { return "配置异常" }
         if git?.pairedKey != nil && !enabled { return "正在停止接管" }
         guard enabled else { return "未接管" }
+        if !consoleUnlocked, git?.pairedKey != nil, bindings.git?.pin == .always { return "锁屏已暂停" }
         return slotSummary(.git) ?? "已接管"
     }
 
@@ -51,12 +56,12 @@ extension ServiceStatus {
         }
     }
 
-    func needsAttention(_ slot: KeySlot) -> Bool {
-        switch self[slot] {
-        case .unpaired, .keyError, .failed: return true
+    func needsAttention(_ purpose: KeyPurpose) -> Bool {
+        switch self[purpose] {
+        case .unbound, .needsPIN, .keyError, .failed: return true
         default: break
         }
-        guard slot == .login else { return false }
+        guard purpose == .login else { return false }
         switch login?.phase {
         case .confirmHosts, .noHosts, .failed: return true
         default: return false
@@ -78,6 +83,7 @@ final class SigningMenu: NSObject, NSMenuDelegate {
     private let deviceAction = NSMenuItem()
     private let git = NSMenuItem()
     private let ssh = NSMenuItem()
+    private lazy var bindings = command("管理密钥绑定…") { $0.editBindings() }
     private let settings = NSMenuItem()
 
     init(model: SigningModel) {
@@ -88,6 +94,7 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         device.isEnabled = false
         settings.title = "通用设置"
         settings.setSymbol("gearshape")
+        bindings.setSymbol("key.horizontal")
         for item in [git, ssh, settings] {
             let submenu = NSMenu()
             submenu.autoenablesItems = false
@@ -97,7 +104,7 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         quit.setSymbol("power")
-        menu.items = [device, deviceAction, .separator(), git, ssh, .separator(), settings, quit]
+        menu.items = [device, deviceAction, .separator(), git, ssh, .separator(), bindings, settings, quit]
         refresh()
     }
 
@@ -110,6 +117,7 @@ final class SigningMenu: NSObject, NSMenuDelegate {
                       attention: status.gitError != nil || (model.managesGit && status.needsAttention(.git)))
         ssh.setStatus("SSH 登录", status.sshSummary(enabled: model.sshSettings.enabled), symbol: "terminal",
                       attention: model.sshSettings.enabled && status.needsAttention(.login))
+        bindings.isEnabled = model.canEditBindings
 
         // Inserting or removing a row under the pointer moves every native item below it.
         // Defer visibility changes until the next opening, disabling obsolete actions now.
@@ -117,8 +125,8 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         if tracking && deviceAction.isHidden { return }
         switch status.state {
         case "candidate": setDeviceAction("配对此钥匙…", "link") { $0.pair() }
-        case "pin": setDeviceAction("输入 PIV PIN 解锁…", "lock.open") { $0.askForPIN() }
-        case "ready": setDeviceAction("锁定本次授权", "lock") { $0.send(.lock) }
+        case "ready": setDeviceAction("暂停本次授权", "pause.circle") { $0.send(.lock) }
+        case "paused": setDeviceAction("恢复本次授权", "play.circle") { $0.send(.resume) }
         case "unavailable": setDeviceAction("重新检查钥匙", "arrow.clockwise") { $0.send(.refresh) }
         case "error": setDeviceAction("重新启动签名服务", "arrow.clockwise") { $0.start() }
         default:
@@ -190,30 +198,35 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         return items
     }
 
-    func slotOptions(_ slot: KeySlot) -> [NSMenuItem] {
-        let name = slot.rawValue
-        guard model.state == "ready" else { return [note("解锁后可检查 \(name) 密钥")] }
-        let status = model.status[slot]
-        var items: [NSMenuItem] = []
+    func slotOptions(_ purpose: KeyPurpose) -> [NSMenuItem] {
+        guard model.canEditBindings else { return [note("连接已配对的钥匙后可管理密钥")] }
+        let binding = model.status.bindings[purpose]
+        let role = purpose == .git ? "签名密钥" : "登录密钥"
+        let label = binding.map { "\(role) · \($0.slot.name) · \($0.algorithm.title)…" } ?? "选择\(role)…"
+        var items = [command(label) { $0.editBindings() }]
+        guard let binding else { return items }
+        items.append(note(binding.policy))
+        items.append(note(binding.interaction))
+        let status = model.status[purpose]
         switch status {
-        case nil, .checking: return [note("正在检查 \(name) 密钥")]
-        case .unpaired:
-            items.append(command(slot == .git ? "配对 9E 签名密钥…" : "配对 9A 登录密钥…") { $0.pairKey(slot) })
+        case .needsPIN:
+            items.append(command("输入 PIV PIN…", enabled: model.status.interaction == nil) { $0.send(.authorize) })
         case .keyError(let error), .failed(let error): items.append(note(error))
-        case .paired: break
+        case .checking: items.append(note("正在检查密钥"))
+        default: break
         }
-        if let key = status?.publicKey, let fingerprint = status?.fingerprint {
-            items.append(command("复制 \(name) 公钥") { _ in copyToClipboard(key) })
-            items.append(command("复制 \(name) 公钥指纹") { _ in copyToClipboard(fingerprint) })
+        items.append(command("复制已绑定公钥") { _ in copyToClipboard(binding.publicKey) })
+        items.append(command("复制公钥指纹") { _ in copyToClipboard(binding.fingerprint) })
+        if status != nil {
+            items.append(command("重新检查 \(binding.slot.name)") { $0.send(.refreshKey, purpose: purpose) })
         }
-        items.append(command("重新检查 \(name)") { $0.send(.refreshKey, slot: slot) })
         return items
     }
 
     private func gitOptions() -> [NSMenuItem] {
-        var items = [command("解锁时接管 Git 签名", checked: model.managesGit) { $0.setManagesGit(!$0.managesGit) },
+        var items = [command("接管 Git 签名", checked: model.managesGit) { $0.setManagesGit(!$0.managesGit) },
                      NSMenuItem.separator()]
-        items += model.managesGit ? slotOptions(.git) : [note("开启后可配置 Git 签名")]
+        items += slotOptions(.git)
         if let error = model.status.gitError {
             items += [.separator(), note(error)]
             if model.state != "error" {

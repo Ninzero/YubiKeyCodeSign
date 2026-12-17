@@ -3,76 +3,103 @@ import AppKit
 
 @MainActor
 final class PINPanel: NSObject, NSWindowDelegate {
-    let token: String
+    let id: UUID
     // A freshly launched menu bar app may be denied activation. Let the panel take key focus itself.
-    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 370, height: 150),
+    private let panel = NSPanel(contentRect: .zero,
                                 styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
-    private let field = NSSecureTextField()
-    private let sealingKey: SecKey
-    private let submitPIN: (Data) -> Void
+    private let field: NSSecureTextField?
+    private let sealingKey: SecKey?
+    private var answer: ((Data?) -> Void)?
 
-    init(token: String, serial: Int, sealingKey: SecKey, submit: @escaping (Data) -> Void) {
-        self.token = token
-        self.sealingKey = sealingKey
-        self.submitPIN = submit
+    init(_ interaction: UserInteraction, answer: @escaping (Data?) -> Void) throws {
+        id = interaction.id
+        sealingKey = try interaction.sealingKey.map(PINEnvelope.publicKey)
+        field = sealingKey == nil ? nil : NSSecureTextField()
+        self.answer = answer
         super.init()
-        panel.title = "解锁 YubiKey PIV"
+        panel.title = field == nil ? "请触摸 YubiKey" : "输入 PIV PIN"
         panel.level = .floating
         panel.hidesOnDeactivate = false
+        panel.worksWhenModal = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        let label = NSTextField(labelWithString: "为 YubiKey \(serial) 的本次连接输入 PIV PIN")
+        // Long user@host values would be truncated in a window title.
+        let label = NSTextField(wrappingLabelWithString: interaction.title + "\n" + interaction.detail)
+        label.preferredMaxLayoutWidth = 400
+        label.lineBreakMode = .byCharWrapping
         label.font = .preferredFont(forTextStyle: .body)
-        field.placeholderString = "PIV PIN"
-        field.setAccessibilityLabel("PIV PIN")
-        let cancel = NSButton(title: "取消", target: self, action: #selector(dismissPanel))
-        cancel.keyEquivalent = "\u{1b}"
-        let submit = NSButton(title: "验证", target: self, action: #selector(confirm))
-        submit.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [NSView(), cancel, submit])
-        buttons.orientation = .horizontal
-        let stack = NSStackView(views: [label, field, buttons])
+        let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancel))
+        cancelButton.keyEquivalent = "\u{1b}"
+        let buttons = NSStackView(views: [NSView(), cancelButton])
+        let stack = NSStackView(views: [label])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 13
         stack.translatesAutoresizingMaskIntoConstraints = false
+        if let field {
+            field.placeholderString = "PIV PIN（6–8 字节）"
+            field.setAccessibilityLabel("PIV PIN")
+            stack.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            let submit = NSButton(title: "验证", target: self, action: #selector(confirm))
+            submit.keyEquivalent = "\r"
+            buttons.addArrangedSubview(submit)
+        }
+        stack.addArrangedSubview(buttons)
         let container = NSView()
         container.addSubview(stack)
         panel.contentView = container
         NSLayoutConstraint.activate([
+            stack.widthAnchor.constraint(equalToConstant: 400),
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
-            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            field.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -20),
+            label.widthAnchor.constraint(equalTo: stack.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
+        panel.setContentSize(container.fittingSize)
         panel.initialFirstResponder = field
     }
 
     func show() {
         panel.center()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
+        if let field {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(field)
+        } else {
+            panel.orderFrontRegardless()
+        }
     }
 
     private func clearInput() {
-        field.currentEditor()?.string = ""
-        field.stringValue = ""
+        field?.currentEditor()?.string = ""
+        field?.stringValue = ""
     }
 
-    @objc func dismissPanel() {
+    // A service-initiated close must not send a cancellation for a superseded request.
+    func dismissPanel() {
+        answer = nil
         clearInput()
         panel.orderOut(nil)
         panel.close()
     }
 
+    @objc private func cancel() { panel.close() }
+
     @objc private func confirm() {
-        guard let ciphertext = try? autoreleasepool(invoking: { try PINEnvelope.seal(field.stringValue, to: sealingKey) })
-        else { NSSound.beep(); return }
+        guard let answer, let field, let sealingKey,
+              let ciphertext = try? autoreleasepool(invoking: { try PINEnvelope.seal(field.stringValue, to: sealingKey) })
+        else { NSSound.beep(); field?.selectText(nil); return }
         dismissPanel()
-        submitPIN(ciphertext)
+        answer(ciphertext)
     }
 
-    func windowWillClose(_ notification: Notification) { clearInput() }
+    func windowWillClose(_ notification: Notification) {
+        clearInput()
+        let callback = answer
+        answer = nil
+        callback?(nil)
+    }
 }

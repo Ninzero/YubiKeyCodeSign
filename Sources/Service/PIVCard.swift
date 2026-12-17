@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import SigningShared
 import YubiKit
@@ -7,8 +6,6 @@ struct ReaderNotReady: LocalizedError {
     var errorDescription: String? { "正在等待读卡器。" }
 }
 
-struct PINRequired: Error {}
-
 struct DeviceMismatch: LocalizedError {
     var errorDescription: String? { "设备证书或序列号与配对记录不符。" }
 }
@@ -16,10 +13,6 @@ struct DeviceMismatch: LocalizedError {
 struct PINUnavailable: LocalizedError {
     let remaining: Int
     var errorDescription: String? { remaining == 0 ? "PIV PIN 已锁定。" : "剩余 PIN 次数较少，请手动授权。" }
-}
-
-extension KeySlot {
-    var piv: PIV.Slot { self == .git ? .cardAuth : .authentication }
 }
 
 /// Only a metadata lookup identifies which slot a missing reference belongs to.
@@ -33,20 +26,15 @@ struct SlotError: LocalizedError {
     }
 
     var errorDescription: String? {
-        let name = slot == .authentication ? "9A" : "9E"
+        let name = String(slot.rawValue, radix: 16, uppercase: true)
         switch problem {
         case .missing: return "未找到 \(name) 密钥"
         case .keyType: return "\(name) 密钥类型不支持"
         case .policy: return "\(name) 密钥策略不兼容"
         case .unreadable: return "无法读取 \(name)"
-        case .changed: return "\(name) 公钥已更改，请重新配对。"
+        case .changed: return "\(name) 公钥或策略已更改，请重新确认。"
         }
     }
-}
-
-protocol SigningSlot: Sendable {
-    func checkPINConditions(minimumAttempts: Int) async throws
-    func sign(_ message: Data) async throws -> Data
 }
 
 /// Public information that can be retained while the reader is free.
@@ -120,61 +108,150 @@ struct PIVCard: Sendable {
         guard remaining >= minimum else { throw PINUnavailable(remaining: remaining) }
     }
 
-    func signingSlot(_ purpose: KeySlot, expected: Data? = nil) async throws -> PIVSigningSlot {
-        let slot = purpose.piv
-        let info: PIV.SlotMetadata
-        do { info = try await session.getMetadata(in: slot) }
+    private func metadata(in slot: PIV.Slot) async throws -> PIV.SlotMetadata {
+        try Task.checkCancellation()
+        do { return try await session.getMetadata(in: slot) }
         catch {
             try Task.checkCancellation()
-            throw SlotError.reading(slot, status: error.responseStatus?.status)
+            switch error {
+            // Never keep scanning a disconnected or unauthenticated device.
+            case .connectionError, .scpError: throw error
+            default: throw SlotError.reading(slot, status: error.responseStatus?.status)
+            }
         }
-        guard case let .ed25519(key) = info.publicKey else { throw SlotError(slot: slot, problem: .keyType) }
-        guard info.pinPolicy == .once, info.touchPolicy == .never else {
-            throw SlotError(slot: slot, problem: .policy)
+    }
+
+    /// The only card command used during discovery is GET METADATA.
+    func inventory() async throws -> [SlotInfo] {
+        var slots = [SlotInfo]()
+        for slot in PIVSlot.allCases {
+            slots.append(try await inspect(slot))
         }
-        guard let result = try? Curve25519.Signing.PublicKey(rawRepresentation: key.keyData) else {
-            throw SlotError(slot: slot, problem: .unreadable)
+        return slots
+    }
+
+    func inspect(_ slot: PIVSlot) async throws -> SlotInfo {
+        do { return try await metadata(in: slot.reference).describe(slot) }
+        catch let error as SlotError {
+            return SlotInfo(slot: slot, problem: error.problem == .missing ? nil : error.localizedDescription)
         }
-        let selected = PIVSigningSlot(card: self, purpose: purpose, publicKey: result)
-        guard expected == nil || selected.sshKey == expected else { throw SlotError(slot: slot, problem: .changed) }
-        return selected
+    }
+
+    /// Re-read immediately before using a PIN or signing, even when another
+    /// purpose has already authorized the same key on this attachment.
+    func signingSlot(_ expected: KeyBinding) async throws -> PIVSigningSlot {
+        let slot = try expected.slot.reference
+        let info = try await metadata(in: slot)
+        guard let key = SSHKey(info.publicKey) else { throw SlotError(slot: slot, problem: .keyType) }
+        guard key.blob == expected.key, info.pin == expected.pin, info.touch == expected.touch else {
+            throw SlotError(slot: slot, problem: .changed)
+        }
+        return PIVSigningSlot(session: session, slot: slot, type: info.keyType, key: key)
     }
 }
 
-struct PIVSigningSlot: SigningSlot {
-    let card: PIVCard
-    let purpose: KeySlot
-    let publicKey: Curve25519.Signing.PublicKey
+private extension PIVSlot {
+    var reference: PIV.Slot {
+        get throws {
+            guard let slot = PIV.Slot(rawValue: rawValue) else { throw ServiceError("未知的 PIV 槽位。") }
+            return slot
+        }
+    }
+}
 
-    var sshKey: Data { SSHAgentProtocol.ed25519(publicKey.rawRepresentation) }
-
-    func checkPINConditions(minimumAttempts: Int) async throws {
-        _ = try await card.signingSlot(purpose, expected: sshKey)
-        try await card.checkPINAttempts(minimum: minimumAttempts)
+private extension PIV.SlotMetadata {
+    var pin: PINPolicy? {
+        switch pinPolicy {
+        case .never: .never
+        case .once: .once
+        case .always: .always
+        default: nil
+        }
     }
 
-    func sign(_ message: Data) async throws -> Data {
+    var touch: TouchPolicy? {
+        switch touchPolicy {
+        case .never: .never
+        case .always: .always
+        case .cached: .cached
+        default: nil
+        }
+    }
+
+    func describe(_ slot: PIVSlot) -> SlotInfo {
+        let blob = SSHKey.blob(for: publicKey)
+        if let blob, let pin, let touch, let binding = KeyBinding(slot: slot, key: blob, pin: pin, touch: touch) {
+            return SlotInfo(slot: slot, binding: binding, generated: generated)
+        }
+        // Do not infer defaults from a slot number. The effective policies
+        // must be explicit, including when a key was moved or imported.
+        let pinName = switch pinPolicy {
+        case .matchAlways: "Match Always"
+        case .matchOnce: "Match Once"
+        default: pin?.rawValue ?? "未知"
+        }
+        let problem: String
+        let algorithm: String?
+        switch keyType {
+        case .rsa(.bits1024):
+            algorithm = "RSA-1024"
+            problem = "RSA 密钥长度不足 2048 位"
+        case .x25519:
+            algorithm = "X25519"
+            problem = "仅用于密钥协商"
+        case .mlDSA:
+            algorithm = "ML-DSA"
+            problem = "暂不支持此签名算法"
+        case .mlKEM:
+            algorithm = "ML-KEM"
+            problem = "仅用于密钥封装"
+        default:
+            algorithm = blob.flatMap { SSHKey(blob: $0)?.algorithm.title }
+            if pinPolicy == .matchAlways || pinPolicy == .matchOnce {
+                problem = "暂不支持生物识别策略"
+            } else if pin == nil || touch == nil {
+                problem = "无法确认 PIN 或触摸策略"
+            } else {
+                problem = "密钥类型不支持或公钥无效"
+            }
+        }
+        return SlotInfo(slot: slot, algorithm: algorithm, generated: generated, problem: problem,
+                        policy: "PIN \(pinName) · Touch \(touch?.rawValue ?? "未知")",
+                        fingerprint: blob.map(LoginSettings.fingerprint))
+    }
+}
+
+struct PIVSigningSlot: Sendable {
+    fileprivate let session: PIVSession
+    fileprivate let slot: PIV.Slot
+    fileprivate let type: PIV.KeyType
+    fileprivate let key: SSHKey
+
+    /// No intervening card commands after VERIFY. SW 6982 can also mean
+    /// touch timeout, so a rejected operation must never resubmit a PIN.
+    func sign(_ message: Data, scheme: String) async throws -> Data {
+        try Task.checkCancellation()
+        guard key.supports(scheme: scheme) else { throw ServiceError("签名算法与密钥不匹配。") }
         let signature: Data
-        do { signature = try await card.session.sign(message, in: purpose.piv, keyType: .ed25519) }
-        catch where error.responseStatus?.status == .securityConditionNotSatisfied { throw PINRequired() }
-        guard publicKey.isValidSignature(signature, for: message) else { throw ServiceError("PIV 签名未通过验签。") }
-        return signature
-    }
-}
-
-extension SigningSlot {
-    /// A newly authenticated channel may already permit signing. Only a PIV
-    /// security-condition response permits one PIN verification on this channel.
-    @MainActor func signAfterReset(_ message: Data, checkAttachment: () throws -> Void,
-                                   verifyPIN: () async throws -> Void) async throws -> Data {
-        try checkAttachment()
-        do { return try await sign(message) }
-        catch is PINRequired {
-            try await checkPINConditions(minimumAttempts: 2)
-            try checkAttachment()
-            try await verifyPIN()
-            try checkAttachment()
-            return try await sign(message)
+        do {
+            switch type {
+            case .ed25519:
+                signature = try await session.sign(message, in: slot, keyType: .ed25519)
+            case .ec(let curve):
+                signature = try await session.sign(message, in: slot, keyType: .ec(curve),
+                                                    using: .hash(curve == .secp256r1 ? .sha256 : .sha384))
+            case .rsa(let size):
+                signature = try await session.sign(message, in: slot, keyType: .rsa(size),
+                                                    using: .pkcs1v15(scheme == "rsa-sha2-256" ? .sha256 : .sha512))
+            default: throw SlotError(slot: slot, problem: .keyType)
+            }
+        } catch let error as PIVSessionError where error.responseStatus?.status == .securityConditionNotSatisfied {
+            throw ServiceError("签名授权未完成或触摸超时。")
         }
+        try Task.checkCancellation()
+        guard SSHSignature.verify(signature, message: message, key: key, scheme: scheme) else {
+            throw ServiceError("PIV 签名未通过验签。")
+        }
+        return signature
     }
 }

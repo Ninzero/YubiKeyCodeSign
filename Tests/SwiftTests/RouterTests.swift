@@ -156,6 +156,67 @@ final class RouterTests: XCTestCase {
         XCTAssertFalse(history.contains(pub.split(separator: " ")[1]))
     }
 
+    func testOnlyIdentityProbeTimeoutMayFallBackAfterMatchingKey() async throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let root = directory.url
+        let socket = root.appendingPathComponent("agent.sock")
+        let secondary = try directory.agent(root.appendingPathComponent("secondary.sock"))
+        let key = root.appendingPathComponent("active")
+        try runCommand("/usr/bin/ssh-keygen", ["-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f", key.path], in: root)
+        try runCommand("/usr/bin/ssh-add", [key.path], in: root, env: secondary)
+        let file = key.appendingPathExtension("pub")
+        let line = try String(contentsOf: file, encoding: .utf8)
+        let identity = try XCTUnwrap(SSHKey(line: line))
+        let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("RouterFixture")
+        let fallback = root.appendingPathComponent("fallback"), calls = root.appendingPathComponent("fallback.calls")
+        try FileManager.default.copyItem(at: binary, to: fallback)
+        let env = secondary.merging(["ROUTER_TEST_RUNTIME": root.path, "GIT_CONFIG_GLOBAL": root.appendingPathComponent("gitconfig").path]) { _, new in new }
+        try runCommand("/usr/bin/git", ["config", "--global", "gpg.ssh.program", fallback.path], in: root, env: env)
+        let message = Data("unsigned commit".utf8)
+        func sign() throws -> Data {
+            try runCommand(binary.path, ["-Y", "sign", "-n", "git", "-f", file.path, "-U"], in: root, env: env, input: message)
+        }
+
+        // A matching identity is not consent. Once the agent is asked to
+        // sign, cancellation or refusal must never cause a second signature.
+        @MainActor final class Attempts { var count = 0 }
+        let attempts = Attempts()
+        let refusing = try await SSHAgentServer(path: socket.path) { frame in
+            switch SSHAgentProtocol.request(frame, key: identity.blob) {
+            case .identities: return SSHAgentProtocol.identity(identity.blob)
+            case .sign: attempts.count += 1
+            case nil: XCTFail("Unexpected request")
+            }
+            return SSHAgentProtocol.failure
+        }
+        XCTAssertThrowsError(try sign())
+        await refusing.stop()
+        let count = await attempts.count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(SigningHistory.recent(in: root).last?.reason, .hardwareFailed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: calls.path))
+
+        // A stalled identity probe alone can hand off the untouched input.
+        let stalled = try await SSHAgentServer(path: socket.path) { frame in
+            XCTAssertEqual(frame, Data([11]))
+            try? await Task.sleep(for: .seconds(4))
+            return SSHAgentProtocol.failure
+        }
+        let start = ContinuousClock.now
+        let signature: Data
+        do { signature = try sign() } catch { await stalled.stop(); throw error }
+        await stalled.stop()
+        XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+        XCTAssertEqual(SigningHistory.recent(in: root).last?.reason, .agentUnreachable)
+        XCTAssertEqual(try String(contentsOf: calls, encoding: .utf8), secondary["SSH_AUTH_SOCK"]! + "\n")
+        let sig = root.appendingPathComponent("signature"), allowed = root.appendingPathComponent("allowed")
+        try signature.write(to: sig)
+        try Data(("owner " + line).utf8).write(to: allowed)
+        try runCommand("/usr/bin/ssh-keygen", ["-Y", "verify", "-I", "owner", "-n", "git", "-f",
+                                              allowed.path, "-s", sig.path], in: root, input: message)
+    }
+
     func testConcurrentHistoryIsPrivateAndBounded() async throws {
         let directory = try TestDirectory()
         let root = directory.url
@@ -182,7 +243,7 @@ final class RouterTests: XCTestCase {
         let server = try await SSHAgentServer(path: socket.path) { frame in
             switch SSHAgentProtocol.request(frame, key: blob) {
             case .identities: return SSHAgentProtocol.identity(blob)
-            case .sign(let message): return SSHAgentProtocol.signed(try! key.signature(for: message))
+            case .sign(let message, let scheme): return SSHAgentProtocol.signed(try! key.signature(for: message), scheme: scheme)
             case nil: return SSHAgentProtocol.failure
             }
         }

@@ -61,7 +61,7 @@ final class SSHLoginTests: XCTestCase {
         }
         var git = Data("SSHSIG".utf8)
         git += field(Data("git".utf8)) + field(Data()) + field(Data("sha256".utf8)) + field(f.session)
-        XCTAssertEqual(SSHAgentProtocol.request(f.packet(git), key: f.key), .sign(git))
+        XCTAssertEqual(SSHAgentProtocol.request(f.packet(git), key: f.key), .sign(git, scheme: "ssh-ed25519"))
         for data in [git, Data(), f.message(sessionID: f.key), f.message(user: ""), f.message(user: "git\n"),
                      f.message(service: "other"), f.message(signed: 0), f.message(serverKey: f.key),
                      f.message(identity: f.host), f.message() + Data([0]), f.message().dropLast()] {
@@ -84,34 +84,74 @@ final class SSHLoginTests: XCTestCase {
         }
     }
 
-    func testDeviceAndEachKeyRequireIndependentConfirmation() throws {
+    @MainActor func testConfirmedBindingsCanShareKeysAndRequireFreshSelection() async throws {
         let f = LoginFixture(), temp = try TestDirectory()
         defer { withExtendedLifetime(temp) {} }
         let file = temp.url.appendingPathComponent("paired-device.json")
         let device = PairedDevice(serial: 5, certificate: "cert")
-        for first in [KeySlot.login, .git] {
-            let second: KeySlot = first == .git ? .login : .git
-            var record = Pairing(device: device)
-            try record.save(to: file)
-            XCTAssertEqual(Pairing.load(from: file), record)
-            XCTAssertNil(record[first])
-            XCTAssertNil(record[second])
-            XCTAssertThrowsError(try record.confirm(first, key: f.key, fingerprint: LoginSettings.fingerprint(f.host), in: file))
-            XCTAssertNil(Pairing.load(from: file)?[first])
-
-            try record.confirm(first, key: f.key, fingerprint: LoginSettings.fingerprint(f.key), in: file)
-            XCTAssertEqual(Pairing.load(from: file)?[first], f.key)
-            XCTAssertNil(Pairing.load(from: file)?[second])
-            XCTAssertThrowsError(try record.confirm(second, key: f.key, fingerprint: LoginSettings.fingerprint(f.key), in: file))
-            try record.confirm(second, key: f.host, fingerprint: LoginSettings.fingerprint(f.host), in: file)
-
-            let replacement = LoginFixture().key
-            try record.confirm(first, key: replacement, fingerprint: LoginSettings.fingerprint(replacement), in: file)
-            let reloaded = try XCTUnwrap(Pairing.load(from: file))
-            XCTAssertEqual(reloaded[first], replacement)
-            XCTAssertEqual(reloaded[second], f.host)
-            XCTAssertEqual(reloaded.device, device)
+        let key = try XCTUnwrap(KeyBinding(slot: .retired9, key: f.key, pin: .always, touch: .cached))
+        let item = SlotInfo(slot: key.slot, binding: key, generated: true)
+        let inventory = SlotInventory(slots: [item])
+        let original = KeyBindings(git: key)
+        let shared = KeyBindings(git: key, login: key)
+        try Pairing(device: device, bindings: original).save(to: file)
+        var reads = 0
+        try await inventory.confirm(shared, replacing: .init(), id: inventory.id) { slot in
+            XCTAssertEqual(slot, key.slot)
+            reads += 1
+            return item
         }
+        XCTAssertEqual(reads, 1)
+        for (id, other) in [(UUID(), key),
+                            (inventory.id, try XCTUnwrap(KeyBinding(slot: key.slot, key: f.host, pin: .always, touch: .cached))),
+                            (inventory.id, try XCTUnwrap(KeyBinding(slot: key.slot, key: f.key, pin: .never, touch: .cached)))] {
+            do {
+                try await inventory.confirm(shared, replacing: original, id: id) { SlotInfo(slot: $0, binding: other) }
+                XCTFail("An expired selection, changed key or changed policy was accepted")
+            } catch is ServiceError {}
+        }
+        XCTAssertEqual(Pairing.load(from: file)?.bindings, original)
+        try Pairing(device: device, bindings: shared).save(to: file)
+        XCTAssertEqual(Pairing.load(from: file)?.bindings, shared)
+        try await inventory.confirm(original, replacing: shared, id: inventory.id) { _ in
+            XCTFail("Unbinding should not require the other slot to be readable")
+            throw CancellationError()
+        }
+        try Pairing(device: device, bindings: original).save(to: file)
+        XCTAssertEqual(Pairing.load(from: file)?.bindings, original)
+    }
+
+    func testInvalidationUsesTheFullConfirmedBinding() throws {
+        let f = LoginFixture()
+        let old = try XCTUnwrap(KeyBinding(slot: .signature, key: f.key, pin: .once, touch: .never))
+        var pair = KeyBindings(git: old, login: old)
+        XCTAssertEqual(pair.purposes(using: old), [.git, .login])
+        for replacement in [
+            KeyBinding(slot: .signature, key: f.host, pin: .once, touch: .never),
+            KeyBinding(slot: .signature, key: f.key, pin: .always, touch: .never),
+            KeyBinding(slot: .signature, key: f.key, pin: .once, touch: .always),
+            KeyBinding(slot: .retired1, key: f.key, pin: .once, touch: .never)
+        ] {
+            pair.git = try XCTUnwrap(replacement)
+            XCTAssertEqual(pair.purposes(using: old), [.login])
+        }
+    }
+
+    func testPreviousFormatOnlyMigratesExplicitEd25519Bindings() throws {
+        let f = LoginFixture(), temp = try TestDirectory()
+        defer { withExtendedLifetime(temp) {} }
+        let file = temp.url.appendingPathComponent("paired-device.json")
+        struct Previous: Encodable { let device: PairedDevice; let git: Data?; let login: Data? }
+        let device = PairedDevice(serial: 3, certificate: "device")
+        for (git, login) in [(f.key, f.host), (nil, f.host), (f.key, nil), (nil, nil)] as [(Data?, Data?)] {
+            try JSONEncoder().encode(Previous(device: device, git: git, login: login)).write(to: file)
+            let migrated = try XCTUnwrap(Pairing.load(from: file))
+            XCTAssertEqual(migrated.device, device)
+            XCTAssertEqual(migrated.bindings.git, git.flatMap { KeyBinding(slot: .cardAuth, key: $0, pin: .once, touch: .never) })
+            XCTAssertEqual(migrated.bindings.login, login.flatMap { KeyBinding(slot: .authentication, key: $0, pin: .once, touch: .never) })
+        }
+        try JSONEncoder().encode(Previous(device: device, git: f.key, login: f.key)).write(to: file)
+        XCTAssertNil(Pairing.load(from: file))
     }
 
     func testLegacyRecordsOnlyImportMatchingDeviceAndKeepSSHAcrossGitRotation() throws {
@@ -121,22 +161,24 @@ final class SSHLoginTests: XCTestCase {
         let login = temp.url.appendingPathComponent("paired-login.json")
         let old = #"{"serial":5,"certificate":"cert","public":"ssh-ed25519 \#(f.host.base64EncodedString())"}"#
         try Data(old.utf8).write(to: file)
-        XCTAssertEqual(Pairing.load(from: file)?[.git], f.host)
-        XCTAssertNil(Pairing.load(from: file)?[.login])
+        XCTAssertEqual(Pairing.load(from: file)?.bindings.git?.key, f.host)
+        XCTAssertNil(Pairing.load(from: file)?.bindings.login?.key)
         for device in [old.replacingOccurrences(of: ":5,", with: ":6,"),
                        old.replacingOccurrences(of: #""cert""#, with: #""other""#), old] {
             let record = #"{"device":\#(device),"key":"\#(f.key.base64EncodedString())"}"#
             try Data(record.utf8).write(to: login)
-            XCTAssertEqual(Pairing.load(from: file)?[.login], device == old ? f.key : nil)
+            XCTAssertEqual(Pairing.load(from: file)?.bindings.login?.key, device == old ? f.key : nil)
         }
-        var migrated = try XCTUnwrap(Pairing.load(from: file))
+        let migrated = try XCTUnwrap(Pairing.load(from: file))
         let replacement = LoginFixture().host
-        try migrated.confirm(.git, key: replacement, fingerprint: LoginSettings.fingerprint(replacement), in: file)
-        XCTAssertEqual(Pairing.load(from: file)?[.login], f.key)
-        XCTAssertEqual(Pairing.load(from: file)?[.git], replacement)
+        var changed = migrated.bindings
+        changed.git = KeyBinding(slot: .retired20, key: replacement, pin: .never, touch: .always)
+        try Pairing(device: migrated.device, bindings: changed).save(to: file)
+        XCTAssertEqual(Pairing.load(from: file)?.bindings.login?.key, f.key)
+        XCTAssertEqual(Pairing.load(from: file)?.bindings.git?.key, replacement)
         try Pairing(device: PairedDevice(serial: 6, certificate: "new")).save(to: file)
-        XCTAssertNil(Pairing.load(from: file)?[.git])
-        XCTAssertNil(Pairing.load(from: file)?[.login])
+        XCTAssertNil(Pairing.load(from: file)?.bindings.git?.key)
+        XCTAssertNil(Pairing.load(from: file)?.bindings.login?.key)
     }
 
     func testPreferencesCannotInstallHostsAndLargestEditFitsControlChannel() throws {
@@ -403,7 +445,6 @@ final class SSHLoginTests: XCTestCase {
         try runCommand("/usr/bin/ssh-add", ["backup"], in: root, env: backup)
         // Leave only the public key available to ssh itself.
         try FileManager.default.removeItem(at: root.appendingPathComponent("backup"))
-        let fp = LoginSettings.fingerprint(f.key)
         // The installed helper uses the real runtime directory. Substitute a
         // list-identities request in this isolated directory, preserving exec
         // and the actual parent/peer process relationship.
@@ -415,7 +456,9 @@ final class SSHLoginTests: XCTestCase {
         """
         try Data(script.utf8).write(to: probe)
         XCTAssertEqual(chmod(probe.path, 0o700), 0)
-        func connect(_ hosts: LoginHostList, expect file: String, bypassProbe: Bool = false) throws {
+        func connect(_ hosts: LoginHostList, expect file: String, bypassProbe: Bool = false,
+                     loginKey: Data? = nil) throws {
+            let fp = LoginSettings.fingerprint(loginKey ?? f.key)
             let override = try hosts.snippet(fingerprint: fp)
                 .replacingOccurrences(of: "/private/tmp/io.ninzero.YubiKeyCodeSign.%i", with: root.path)
                 .replacingOccurrences(of: "/Applications/YubiKeyCodeSign.app/Contents/MacOS/yksign-agent",
@@ -446,7 +489,7 @@ final class SSHLoginTests: XCTestCase {
         try await agent.start(key: f.key, hosts: hosts, available: { true }) { request in
             XCTAssertEqual(request.originalHost, "login.invalid")
             guard let signature = try? f.login.signature(for: request.message) else { return SSHAgentProtocol.failure }
-            return SSHAgentProtocol.signed(signature)
+            return SSHAgentProtocol.signed(signature, scheme: request.scheme)
         }
         for options in [["-t", "ed25519"], ["-t", "ecdsa", "-b", "256"], ["-t", "ecdsa", "-b", "384"],
                         ["-t", "ecdsa", "-b", "521"], ["-t", "rsa", "-b", "2048"]] {
@@ -467,6 +510,17 @@ final class SSHLoginTests: XCTestCase {
             do { try connect(hosts, expect: "login.pub") }
             catch { await agent.stop(); throw error }
             if options.firstIndex(of: "rsa") != nil {
+                // Vary the user key independently of the server key and verify
+                // actual OpenSSH agent flags and signature encoding on the peer.
+                for algorithm in KeyAlgorithm.allCases where algorithm != .ed25519 {
+                    let signer = try TestSigner(algorithm)
+                    try await agent.start(key: signer.key.blob, hosts: hosts, available: { true }) { request in
+                        guard let raw = try? signer.sign(request.message, request.scheme) else { return SSHAgentProtocol.failure }
+                        return SSHAgentProtocol.signed(raw, scheme: request.scheme)
+                    }
+                    do { try connect(hosts, expect: "login.pub", loginKey: signer.key.blob) }
+                    catch { await agent.stop(); throw error }
+                }
                 await agent.stop()
                 try connect(hosts, expect: "backup.pub")
             }

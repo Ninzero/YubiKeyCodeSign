@@ -30,9 +30,11 @@ enum LoginHostFile {
     }
 
     private static func verify(_ signature: Data, message: Data, key: Data) throws {
-        guard key.count == 51, key == SSHAgentProtocol.ed25519(key.suffix(32)),
-              let verifier = try? Curve25519.Signing.PublicKey(rawRepresentation: key.suffix(32)),
-              verifier.isValidSignature(signature, for: message) else { throw invalid }
+        // The allowlist uses one fixed scheme per key, independent of any
+        // signature flags that SSH clients negotiate for login requests.
+        guard let identity = SSHKey(blob: key),
+              SSHSignature.verify(signature, message: message, key: identity,
+                                  scheme: identity.algorithm.defaultScheme) else { throw invalid }
     }
 
     private static func encode(_ hosts: LoginHostList, key: Data, signature: Data) throws -> Data {

@@ -88,7 +88,8 @@ final class LoginAgent {
         stop()
         guard !hosts.routes.isEmpty else { return }
         do {
-            try Data(("ssh-ed25519 " + key.base64EncodedString()).utf8).write(to: file, options: .atomic)
+            guard let identity = SSHKey(blob: key) else { throw ServiceError("登录公钥格式无效。") }
+            try Data(identity.line.utf8).write(to: file, options: .atomic)
             guard chmod(file.path, 0o600) == 0 else { throw POSIXError(.EACCES) }
             // session-bind has no hostname. Only the ssh process that ran the
             // matching probe may use this route, once, for a direct connection.
@@ -131,46 +132,17 @@ final class LoginAgent {
         var info = stat()
         guard LoginSettings.validFingerprint(fingerprint), SigningHistory.isPrivateDirectory(runtime),
               lstat(path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFSOCK,
-              info.st_mode & 0o077 == 0, var address = try? SSHAgentServer.address(for: path) else { return false }
+              info.st_mode & 0o077 == 0 else { return false }
         let pub = open(runtime.appendingPathComponent("login.pub").path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
         guard pub >= 0 else { return false }
         let file = FileHandle(fileDescriptor: pub, closeOnDealloc: true)
         guard fstat(pub, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
-              info.st_mode & 0o077 == 0, info.st_size == 80,
-              let data = try? file.read(upToCount: 81), data.count == 80,
-              data.starts(with: "ssh-ed25519 ".utf8), let key = Data(base64Encoded: data.dropFirst(12)),
-              key.count == 51, SSHAgentProtocol.ed25519(key.suffix(32)) == key,
-              LoginSettings.fingerprint(key) == fingerprint else { return false }
+              info.st_mode & 0o077 == 0, (1...1024).contains(info.st_size),
+              let data = try? file.read(upToCount: 1025), data.count == info.st_size,
+              let line = String(data: data, encoding: .utf8),
+              let identity = SSHKey(line: line), identity.line == line,
+              LoginSettings.fingerprint(identity.blob) == fingerprint else { return false }
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        do { try SSHAgentServer.configure(fd) } catch { return false }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard result == 0 || errno == EINPROGRESS else { return false }
-        let deadline = DispatchTime.now().uptimeNanoseconds + 350_000_000
-        func waitFor(_ event: Int32) -> Bool {
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadline else { return false }
-            var descriptor = pollfd(fd: fd, events: Int16(event), revents: 0)
-            return poll(&descriptor, 1, Int32((deadline - now) / 1_000_000)) == 1 && descriptor.revents & Int16(event) != 0
-        }
-        let request = SSHAgentProtocol.field(Data([11]))
-        guard waitFor(POLLOUT), request.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == request.count else {
-            return false
-        }
-        let expected = SSHAgentProtocol.field(SSHLoginProtocol.identity(key))
-        var response = Data()
-        while response.count < expected.count {
-            guard waitFor(POLLIN) else { return false }
-            var buffer = [UInt8](repeating: 0, count: expected.count - response.count)
-            let count = read(fd, &buffer, buffer.count)
-            guard count > 0 else { return false }
-            response.append(contentsOf: buffer.prefix(count))
-            guard expected.starts(with: response) else { return false }
-        }
-        return true
+        return SSHAgentSocket.identities(at: path) == SSHLoginProtocol.identity(identity.blob)
     }
 }

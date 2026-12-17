@@ -1,5 +1,6 @@
 import SigningShared
 import AppKit
+import LocalAuthentication
 import ServiceManagement
 import SwiftUI
 
@@ -7,7 +8,12 @@ import SwiftUI
 final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     @Published private(set) var status = ServiceStatus("starting", message: "正在连接服务") {
         didSet {
-            if sshStatus?.editor?.session != oldValue.login?.editor?.session || state != "ready" { closeHostEditor() }
+            if let check = ownerCheck, !status.canApply(check.command) { cancelOwnerCheck() }
+            if token != oldValue.token || !canEditBindings || status.bindings != oldValue.bindings {
+                bindingEditor?.close()
+            }
+            if sshStatus?.editor?.session != oldValue.login?.editor?.session || !canEditSSHHosts { closeHostEditor() }
+            bindingEditor?.standardWindowButton(.closeButton)?.isEnabled = !status.savingBindings
             hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
             if state != oldValue.state { updateStatusIcon() }
             signingMenu.refresh()
@@ -24,10 +30,12 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
               let settings = try? JSONDecoder().decode(LoginSettings.self, from: data) else { return LoginSettings() }
         return settings
     }()
+    private var bindingEditor: NSWindow?
     private var hostEditor: NSWindow?
     private var statusItem: NSStatusItem?
     private(set) lazy var signingMenu = SigningMenu(model: self)
-    private var sealingKey: SecKey?
+    @Published private var ownerCheck: (command: Control, context: LAContext)?
+    var authenticating: Bool { ownerCheck != nil }
     private var process: Process?
     private var control: FileHandle?
     private var pinPanel: PINPanel?
@@ -99,19 +107,65 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 
     func update(_ line: String) {
         guard let event = try? JSONDecoder().decode(ServiceStatus.self, from: Data(line.utf8)) else { return }
-        if token != event.token || event.state != "pin" { closePanel() }
+        let didPair = state == "candidate" && event.state == "ready"
+        if token != event.token || pinPanel?.id != event.interaction?.id || !event.consoleUnlocked || event.state != "ready" {
+            closePanel()
+        }
         status = event
-        sealingKey = event.sealingKey.flatMap { try? PINEnvelope.publicKey($0) }
         if state == "error" { errorOutput = event.message }
-        if state == "pin" && event.prompt { askForPIN() }
+        guard !quitting, state == "ready", status.consoleUnlocked else { return }
+        if didPair { editBindings(usingCurrentScan: true) }
+        if let interaction = event.interaction, pinPanel == nil { present(interaction) }
     }
 
-    func send(_ operation: Control.Operation, sealedPIN: Data? = nil, slot: KeySlot? = nil, fingerprint: String? = nil,
-              loginHostEdit: LoginHostEdit? = nil) {
-        if operation == .lock { closeHostEditor() }
+    func send(_ operation: Control.Operation, sealedPIN: Data? = nil, purpose: KeyPurpose? = nil,
+              loginHostEdit: LoginHostEdit? = nil, bindings: KeyBindings? = nil, requestID: UUID? = nil) {
+        if operation == .lock {
+            cancelOwnerCheck()
+            closeHostEditor()
+            bindingEditor?.close()
+            closePanel()
+        }
         let command = Control(operation, token: token, sealedPIN: sealedPIN,
                               loginSettings: operation == .configureLogin ? sshSettings : nil,
-                              slot: slot, fingerprint: fingerprint, loginHostEdit: loginHostEdit)
+                              purpose: purpose, loginHostEdit: loginHostEdit, bindings: bindings, requestID: requestID)
+        if operation == .bind || operation == .setLoginHosts || operation == .pair {
+            guard !authenticating, status.canApply(command) else { return }
+            if let reason = status.ownerAuthenticationReason(for: command) {
+                verifyOwner(for: command, reason: reason)
+                return
+            }
+        }
+        write(command)
+    }
+
+    // A new macOS authorization covers only this edit, on the same device, inventory or host session.
+    private func verifyOwner(for command: Control, reason: String) {
+        let context = LAContext()
+        ownerCheck = (command, context)
+        Task { [weak self] in
+            do {
+                let accepted = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+                guard let self, self.ownerCheck?.context === context else { return }
+                self.cancelOwnerCheck()
+                if accepted, self.status.canApply(command) { self.write(command) }
+            } catch {
+                guard let self, self.ownerCheck?.context === context else { return }
+                self.cancelOwnerCheck()
+                guard (error as? LAError)?.code != .userCancel else { return }
+                let alert = NSAlert(error: error)
+                alert.messageText = "未通过 Mac 身份验证，未保存更改"
+                alert.runModal()
+            }
+        }
+    }
+
+    private func cancelOwnerCheck() {
+        ownerCheck?.context.invalidate()
+        ownerCheck = nil
+    }
+
+    private func write(_ command: Control) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let control,
@@ -126,20 +180,30 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         pinPanel = nil
     }
 
-    func askForPIN() {
-        guard state == "pin", !token.isEmpty, let sealingKey else { return }
-        if let panel = pinPanel, panel.token == token { panel.show(); return }
-        closePanel()
+    private func present(_ request: UserInteraction) {
         let expected = token
-        pinPanel = PINPanel(token: expected, serial: serial, sealingKey: sealingKey) { [weak self] ciphertext in
-            guard let self, self.token == expected, self.state == "pin" else { return }
-            self.send(.unlock, sealedPIN: ciphertext)
+        do {
+            // Retain a closed panel until the service acknowledges its ID. A status
+            // change for the other purpose must never reopen a submitted prompt.
+            pinPanel = try PINPanel(request) { [weak self] ciphertext in
+                guard let self, self.token == expected, self.status.interaction?.id == request.id else { return }
+                self.send(ciphertext == nil ? .cancelInteraction : .providePIN,
+                          sealedPIN: ciphertext, requestID: request.id)
+            }
+            if request.sealingKey == nil, let purpose = request.purpose, status.bindings[purpose]?.touch == .cached {
+                // A cached touch can finish before the user needs a reminder.
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+                    guard let self, self.pinPanel?.id == request.id else { return }
+                    self.pinPanel?.show()
+                }
+            } else { pinPanel?.show() }
+        } catch {
+            send(.cancelInteraction, requestID: request.id)
         }
-        pinPanel?.show()
     }
 
     func pair() {
-        guard state == "candidate", let certificate = status.certificate else { return }
+        guard state == "candidate", status.consoleUnlocked, let certificate = status.certificate else { return }
         let expected = token
         let alert = NSAlert()
         alert.messageText = status.paired ? "替换已配对的 YubiKey？" : "配对此 YubiKey？"
@@ -148,7 +212,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         设备证书指纹（SHA-256）
         \(certificate)
 
-        解锁后，可在“Git 签名”和“SSH 登录”中分别配对所需的密钥。
+        \(status.paired ? "配对会替换原设备及其密钥绑定。" : "")配对后可分别为 Git 签名和 SSH 登录选择密钥。
         """
         alert.addButton(withTitle: "配对")
         alert.addButton(withTitle: "取消")
@@ -175,7 +239,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     var canEditSSHHosts: Bool {
-        state == "ready" && sshSettings.enabled && status.ssh?.pairedKey != nil && sshStatus?.editor != nil
+        canEditBindings && sshSettings.enabled && status.ssh?.pairedKey != nil && sshStatus?.editor != nil
     }
 
     private func closeHostEditor() {
@@ -184,7 +248,15 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === hostEditor { hostEditor = nil }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === hostEditor {
+            if ownerCheck?.command.op == .setLoginHosts { cancelOwnerCheck() }
+            hostEditor = nil
+        }
+        if window === bindingEditor {
+            if ownerCheck?.command.op == .bind { cancelOwnerCheck() }
+            bindingEditor = nil
+        }
     }
 
     func editSSHHosts() {
@@ -208,27 +280,24 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         window.makeKeyAndOrderFront(nil)
     }
 
-    func pairKey(_ slot: KeySlot) {
-        guard state == "ready", case .unpaired(let key) = status[slot] else { return }
-        let fingerprint = LoginSettings.fingerprint(key)
-        let expected = token
-        let alert = NSAlert()
-        let detail: String
-        switch slot {
-        case .git:
-            alert.messageText = "允许此 9E 密钥用于 Git 签名？"
-            detail = "配对会替换之前的 Git 签名密钥记录。解锁并开启接管后，本机进程可请求 Git 签名，无需再次确认。"
-        case .login:
-            alert.messageText = "允许此 9A 密钥用于 SSH 登录？"
-            detail = "配对会替换之前的登录密钥记录。解锁并开启接管后，系统 SSH 可为白名单中的主机请求登录签名，无需再次确认。更换 9A 后需重新核对白名单。"
-        }
-        alert.informativeText = "YubiKey \(serial) · \(slot.rawValue) 公钥指纹\n\(fingerprint)\n\n\(detail)"
-        alert.addButton(withTitle: "配对")
-        alert.addButton(withTitle: "取消")
+    var canEditBindings: Bool { state == "ready" && status.consoleUnlocked }
+
+    func closeBindings() { bindingEditor?.close() }
+
+    func editBindings(usingCurrentScan: Bool = false) {
+        guard canEditBindings else { return }
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn, expected == token, status[slot] == .unpaired(key) {
-            send(.pairKey, slot: slot, fingerprint: fingerprint)
-        }
+        if let bindingEditor { bindingEditor.makeKeyAndOrderFront(nil); return }
+        let editor = BindingEditor(draft: status.bindings, model: self)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
+        window.title = "管理密钥绑定 · YubiKey \(serial)"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        bindingEditor = window
+        window.makeKeyAndOrderFront(nil)
+        if !status.scanning, !usingCurrentScan || status.inventoryID == nil { send(.scanSlots) }
     }
 
     func showSigningHistory() {
@@ -283,6 +352,8 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        cancelOwnerCheck()
+        bindingEditor?.close()
         closePanel()
         closeHostEditor()
         guard !quitting else { return .terminateLater }

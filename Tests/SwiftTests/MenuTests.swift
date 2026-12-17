@@ -52,12 +52,13 @@ final class MenuTests: XCTestCase {
         let ready = ServiceStatus("ready", message: "已解锁", serial: 12347446)
         model.update(String(decoding: try JSONEncoder().encode(ready), as: UTF8.self))
         XCTAssertNotNil(menu.item(withTitle: "YubiKey …7446")?.view)
-        XCTAssertEqual(menu.item(withTitle: "锁定本次授权")?.isHidden, false)
+        XCTAssertEqual(menu.item(withTitle: "暂停本次授权")?.isHidden, false)
+        XCTAssertEqual(menu.item(withTitle: "管理密钥绑定…")?.isEnabled, true)
         for parent in [git, ssh] {
             XCTAssertTrue(parent.view is StatusMenuRow)
             let submenu = try XCTUnwrap(parent.submenu)
             controller.menuNeedsUpdate(submenu)
-            XCTAssertEqual(submenu.items.first?.title, "解锁时接管 \(parent.title)")
+            XCTAssertEqual(submenu.items.first?.title, "接管 \(parent.title)")
         }
         let quit = try XCTUnwrap(menu.item(withTitle: "退出"))
         XCTAssertEqual(quit.keyEquivalent, "q")
@@ -73,20 +74,21 @@ final class MenuTests: XCTestCase {
         let absent = ServiceStatus("absent", message: "等待插入")
         model.update(String(decoding: try JSONEncoder().encode(absent), as: UTF8.self))
         XCTAssertIdentical(menu.items.first?.view, header)
-        XCTAssertEqual(menu.item(withTitle: "锁定本次授权")?.isEnabled, false)
-        XCTAssertEqual(menu.item(withTitle: "锁定本次授权")?.isHidden, false)
+        XCTAssertEqual(menu.item(withTitle: "暂停本次授权")?.isEnabled, false)
+        XCTAssertEqual(menu.item(withTitle: "暂停本次授权")?.isHidden, false)
+        XCTAssertEqual(menu.item(withTitle: "管理密钥绑定…")?.isEnabled, false)
         header.removeFromSuperview()
         controller.menuNeedsUpdate(menu)
         XCTAssertEqual(menu.items.first?.accessibilityLabel(), "YubiKey 等待插入")
         XCTAssertEqual(menu.items.filter { $0.view != nil }.count, 3)
-        XCTAssertTrue(menu.items.filter { !$0.isHidden }.allSatisfy { $0.title != "锁定本次授权" })
+        XCTAssertTrue(menu.items.filter { !$0.isHidden }.allSatisfy { $0.title != "暂停本次授权" })
         XCTAssertIdentical(menu.item(withTitle: "Git 签名"), git)
         XCTAssertIdentical(menu.item(withTitle: "SSH 登录"), ssh)
     }
 
     func testSharedAuthorizationAndIndependentPreferences() {
         for (state, summary) in [("starting", "正在连接"), ("absent", "待插入"), ("candidate", "待配对"),
-                                 ("pin", "待解锁"), ("unavailable", "暂不可用"), ("error", "服务离线")] {
+                                 ("paused", "已暂停"), ("unavailable", "暂不可用"), ("error", "服务离线")] {
             let status = ServiceStatus(state, message: "")
             XCTAssertEqual(status.gitSummary(enabled: true), summary)
             XCTAssertEqual(status.sshSummary(enabled: true), summary)
@@ -131,11 +133,10 @@ final class MenuTests: XCTestCase {
     func testEitherSlotMayNeedAttentionWithoutBlockingTheOther() throws {
         var login = LoginStatus()
         login.phase = .ready(hostCount: 1)
-        for slot in [KeySlot.git, .login] {
-            let name = slot.rawValue
+        for slot in KeyPurpose.allCases {
             let cases: [(SlotStatus, String)] = [
-                (.checking, "正在检查"), (.unpaired(Data([3])), "\(name) 待配对"),
-                (.keyError("未找到 \(name) 密钥"), "未找到 \(name) 密钥"), (.failed("读卡器错误"), "暂不可用")
+                (.checking, "正在检查"), (.unbound, "待绑定"), (.needsPIN, "待输入 PIN"),
+                (.keyError("未找到 8B 密钥"), "未找到 8B 密钥"), (.failed("读卡器错误"), "暂不可用")
             ]
             for (phase, summary) in cases {
                 let sent = ServiceStatus("ready", message: "已解锁", git: slot == .git ? phase : .paired(Data([2])),
@@ -148,6 +149,142 @@ final class MenuTests: XCTestCase {
                 XCTAssertNil(status[slot]?.pairedKey)
             }
         }
+    }
+
+    private func binding(_ slot: PIVSlot, pin: PINPolicy, byte: UInt8 = 0x41) throws -> KeyBinding {
+        let blob = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: byte, count: 32))
+        return try XCTUnwrap(KeyBinding(slot: slot, key: blob, pin: pin, touch: .never))
+    }
+
+    func testDuplicatePublicKeysKeepSeparateSlotPolicies() throws {
+        let strict = try binding(.signature, pin: .always)
+        let other = try binding(.retired1, pin: .never)
+        let different = try binding(.cardAuth, pin: .never, byte: 0x42)
+        let slots = [strict, other, different].map { SlotInfo(slot: $0.slot, binding: $0) }
+        let status = ServiceStatus("ready", message: "", bindings: KeyBindings(git: strict), slots: slots)
+        XCTAssertEqual(status.otherSlots(for: strict), [.retired1])
+        XCTAssertEqual(status.otherSlots(for: other), [.signature])
+        XCTAssertTrue(status.otherSlots(for: different).isEmpty)
+        XCTAssertEqual(status.bindings.git?.pin, .always)
+    }
+
+    func testOnlyAlreadyAuthorizedNoninteractivePINPoliciesAllowLockedUse() throws {
+        for policy in PINPolicy.allCases {
+            let key = try binding(.authentication, pin: policy)
+            let locked = ServiceStatus("ready", message: "", git: .paired(key.key), bindings: KeyBindings(git: key),
+                                       consoleUnlocked: false)
+            XCTAssertEqual(locked.gitSummary(enabled: true), policy == .always ? "锁屏已暂停" : "已接管")
+            for allow in [false, true] {
+                XCTAssertEqual(key.allowsLockedUse(for: .git, allowLockedLogin: allow), policy != .always)
+                XCTAssertEqual(key.allowsLockedUse(for: .login, allowLockedLogin: allow), policy != .always && allow)
+            }
+        }
+    }
+
+    @MainActor func testDynamicBindingAndRequestAreLimitedToTheirPurpose() throws {
+        _ = NSApplication.shared
+        let model = SigningModel()
+        let git = try binding(.retired10, pin: .once)
+        let ssh = try binding(.signature, pin: .always, byte: 0x42)
+        let touch = UserInteraction(purpose: .login, title: "请触摸", detail: "SSH 登录")
+        let status = ServiceStatus("ready", token: "A", message: "已连接", git: .needsPIN,
+                                   ssh: .paired(ssh.key), bindings: KeyBindings(git: git, login: ssh), interaction: touch)
+        XCTAssertEqual(status.gitSummary(enabled: true), "待输入 PIN")
+        XCTAssertEqual(status.sshSummary(enabled: true), "等待触摸")
+        model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        let gitOptions = model.signingMenu.slotOptions(.git)
+        XCTAssertTrue(gitOptions.contains { $0.title.contains("8B · Ed25519") })
+        XCTAssertTrue(gitOptions.contains { $0.title == "PIN Once · Touch Never" })
+        XCTAssertTrue(gitOptions.contains { $0.title == "输入 PIV PIN…" && !$0.isEnabled })
+        let sshOptions = model.signingMenu.slotOptions(.login)
+        XCTAssertTrue(sshOptions.contains { $0.title.contains("9C · Ed25519") })
+        XCTAssertFalse(sshOptions.contains { $0.title == "输入 PIV PIN…" })
+        let paused = ServiceStatus("paused", token: "B", message: "已暂停")
+        model.update(String(decoding: try JSONEncoder().encode(paused), as: UTF8.self))
+        XCTAssertEqual(model.signingMenu.menu.item(withTitle: "恢复本次授权")?.isEnabled, true)
+        XCTAssertFalse(model.canEditBindings)
+    }
+
+    @MainActor func testPairingOpensOneEditorAndRevocationClosesIt() throws {
+        let app = NSApplication.shared
+        let model = SigningModel()
+        defer { model.closeBindings() }
+        let key = try binding(.keyManagement, pin: .always)
+        let slots = [SlotInfo(slot: key.slot, binding: key)]
+        let id = UUID()
+        func emit(_ state: String, token: String, bindings: KeyBindings = .init(), unlocked: Bool = true) throws {
+            let status = ServiceStatus(state, token: token, message: "", serial: 12347446, bindings: bindings,
+                                       slots: slots, inventoryID: id, consoleUnlocked: unlocked)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        func editors() -> [NSWindow] {
+            app.windows.filter { $0.title == "管理密钥绑定 · YubiKey 12347446" && $0.isVisible }
+        }
+        try emit("candidate", token: "A")
+        XCTAssertTrue(editors().isEmpty)
+        try emit("ready", token: "B")
+        let window = try XCTUnwrap(editors().first)
+        try emit("ready", token: "B")
+        model.editBindings()
+        XCTAssertEqual(editors().count, 1)
+        XCTAssertIdentical(editors().first, window)
+        let saved = KeyBindings(git: key, login: key)
+        try emit("ready", token: "B", bindings: saved)
+        XCTAssertTrue(editors().isEmpty)
+        model.editBindings()
+        XCTAssertEqual(editors().count, 1)
+        try emit("ready", token: "B", bindings: saved, unlocked: false)
+        XCTAssertTrue(editors().isEmpty)
+        try emit("ready", token: "C", bindings: saved)
+        XCTAssertTrue(editors().isEmpty)
+    }
+
+    func testDraftPreservesUnreadableBindingAndRejectsStaleInventoryOrPolicy() throws {
+        let old = try binding(.signature, pin: .once)
+        let new = try binding(.retired20, pin: .always, byte: 0x42)
+        let id = UUID()
+        let slots = [SlotInfo(slot: old.slot, problem: "读取失败"), SlotInfo(slot: new.slot, binding: new, generated: true)]
+        let status = ServiceStatus("ready", token: "A", message: "", bindings: KeyBindings(git: old),
+                                   slots: slots, inventoryID: id)
+        func proposal(_ login: KeyBinding, snapshot: UUID? = nil, token: String = "A") -> Control {
+            Control(.bind, token: token, bindings: KeyBindings(git: old, login: login), requestID: snapshot ?? id)
+        }
+        XCTAssertTrue(status.canApply(proposal(new)))
+        XCTAssertFalse(status.canApply(proposal(new, snapshot: UUID())))
+        XCTAssertFalse(status.canApply(proposal(new, token: "B")))
+        XCTAssertFalse(status.canApply(proposal(try binding(new.slot, pin: .once, byte: 0x42))))
+        XCTAssertFalse(status.canApply(proposal(try binding(new.slot, pin: .always, byte: 0x43))))
+        XCTAssertFalse(status.canApply(proposal(old)))
+        XCTAssertTrue(slots[0].menuTitle.contains("读取失败"))
+        XCTAssertTrue(slots[1].menuTitle.contains("卡内生成"))
+        XCTAssertTrue(SlotInfo(slot: .retired12).menuTitle.contains("空槽位"))
+        let empty = ServiceStatus("ready", token: "A", message: "", slots: slots, inventoryID: id)
+        XCTAssertTrue(empty.canApply(Control(.bind, token: "A", bindings: KeyBindings(git: new, login: new), requestID: id)))
+    }
+
+    func testNeverChangesRequireMacAuthenticationAndExpiredEditCannotBeSaved() throws {
+        let never = try binding(.retired1, pin: .never)
+        let once = try binding(.authentication, pin: .once, byte: 0x42)
+        let both = KeyBindings(git: once, login: never)
+        let edit = LoginHostEdit(session: UUID(), text: "host")
+        var login = LoginStatus()
+        login.editor = edit
+        let status = ServiceStatus("ready", token: "A", message: "", ssh: .paired(never.key), login: login, bindings: both)
+        let add = Control(.bind, token: "A", bindings: both)
+        let remove = Control(.bind, token: "A", bindings: KeyBindings(git: once))
+        let change = Control(.bind, token: "A", bindings: KeyBindings(git: once, login: once))
+        XCTAssertNotNil(ServiceStatus("ready", message: "").ownerAuthenticationReason(for: add))
+        XCTAssertNotNil(status.ownerAuthenticationReason(for: remove))
+        XCTAssertNotNil(status.ownerAuthenticationReason(for: change))
+        XCTAssertNotNil(status.ownerAuthenticationReason(for: Control(.pair, token: "A")))
+        XCTAssertNil(status.ownerAuthenticationReason(for: Control(.bind, token: "A", bindings: KeyBindings(login: never))))
+        let save = Control(.setLoginHosts, token: "A", loginHostEdit: edit)
+        XCTAssertNotNil(status.ownerAuthenticationReason(for: save))
+        XCTAssertTrue(status.canApply(save))
+        XCTAssertFalse(status.canApply(Control(.setLoginHosts, token: "A", loginHostEdit: .init(session: UUID(), text: ""))))
+        let locked = ServiceStatus("ready", token: "A", message: "", ssh: .paired(never.key), login: login,
+                                   bindings: both, consoleUnlocked: false)
+        XCTAssertFalse(locked.canApply(save))
     }
 
     @MainActor func testMissingSlotIsDistinctFromUnreadableKeyAndUnrelatedErrors() {

@@ -6,8 +6,30 @@ import YubiKit
 @testable import Service
 
 final class ServiceTests: XCTestCase {
+    func testMixedPairingRecordsCannotRestoreOlderBindings() throws {
+        let temp = try TestDirectory()
+        defer { withExtendedLifetime(temp) {} }
+        let file = temp.url.appendingPathComponent("paired-device.json")
+        let key = SSHAgentProtocol.ed25519(Curve25519.Signing.PrivateKey().publicKey.rawRepresentation).base64EncodedString()
+        let legacy = #""serial":5,"certificate":"old","public":"ssh-ed25519 \#(key)""#
+        let device = #""device":{"serial":6,"certificate":"new"}"#
+        let duplicate = #""git":"\#(key)","login":"\#(key)""#
+        for fields in [
+            #"\#(legacy),\#(device),\#(duplicate)"#,
+            #"\#(legacy),\#(device),"bindings":null"#,
+            #"\#(legacy),\#(device),"bindings":{}"#,
+            #"\#(legacy),"bindings":{}"#,
+            #"\#(legacy),"git":null"#,
+            #"\#(legacy),"login":null"#,
+            #"\#(device),"bindings":{},\#(duplicate)"#
+        ] {
+            try Data("{\(fields)}".utf8).write(to: file)
+            XCTAssertNil(Pairing.load(from: file))
+        }
+    }
+
     func testGitSignatureNamespaceKeyAndFields() {
-        let key = Data("test key".utf8)
+        let key = SSHAgentProtocol.ed25519(Curve25519.Signing.PrivateKey().publicKey.rawRepresentation)
         let field = SSHAgentProtocol.field
         func frame(namespace: String = "git", hash: String = "sha512", size: Int = 64, reserved: Data = Data(),
                    flags: Int = 0, suffix: Data = Data()) -> (Data, Data) {
@@ -19,7 +41,7 @@ final class ServiceTests: XCTestCase {
         }
         XCTAssertEqual(SSHAgentProtocol.request(Data([11]), key: key), .identities)
         for (packet, message) in [frame(), frame(hash: "sha256", size: 32)] {
-            XCTAssertEqual(SSHAgentProtocol.request(packet, key: key), .sign(message))
+            XCTAssertEqual(SSHAgentProtocol.request(packet, key: key), .sign(message, scheme: "ssh-ed25519"))
             XCTAssertNil(SSHAgentProtocol.request(packet, key: Data()))
             XCTAssertNil(SSHAgentProtocol.request(packet.dropLast(), key: key))
         }
@@ -31,8 +53,6 @@ final class ServiceTests: XCTestCase {
 
     @MainActor func testUSBPairSelectionWithoutKeys() throws {
         let record = try JSONDecoder().decode(PairedDevice.self, from: Data(#"{"serial":1,"certificate":"test"}"#.utf8))
-        XCTAssertEqual(KeySlot.git.piv, .cardAuth)
-        XCTAssertEqual(KeySlot.login.piv, .authentication)
         XCTAssertEqual(USBMonitor.choose(in: [10: 1, 20: 2], pairedSerial: record.serial), 10)
         XCTAssertEqual(USBMonitor.choose(in: [10: 0, 20: 2], pairedSerial: 1), 10)
         XCTAssertNil(USBMonitor.choose(in: [10: 0, 20: 0], pairedSerial: 1))
