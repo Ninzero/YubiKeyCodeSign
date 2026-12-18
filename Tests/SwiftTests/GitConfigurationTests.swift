@@ -3,18 +3,20 @@ import Foundation
 import SigningShared
 import XCTest
 
-private final class GitSandbox {
+final class GitSandbox {
     let directory: TestDirectory
     let root: URL
     let global: URL
     let helper: URL
     let bridge: URL
+    var support: URL { root.appendingPathComponent("Library/Application Support/YubiKeyCodeSign") }
+    var legacyProfile: URL { support.appendingPathComponent("git-session.config") }
     let runtime: URL
     let takeover: GitSigningConfiguration
     var env: [String: String]
     private var owner: Int32?
 
-    init() throws {
+    init(useInstalledPath: Bool = false) throws {
         directory = try TestDirectory()
         root = directory.url
         global = root.appendingPathComponent(".gitconfig")
@@ -35,6 +37,9 @@ private final class GitSandbox {
                "GIT_AUTHOR_NAME": "Tester", "GIT_COMMITTER_NAME": "Tester",
                "GIT_AUTHOR_EMAIL": "test@example.org", "GIT_COMMITTER_EMAIL": "test@example.org"]
         takeover = GitSigningConfiguration(runtime: runtime, environment: env)
+        if !useInstalledPath {
+            try git(["config", "--file", bridge.path, "gpg.ssh.program", helper.path])
+        }
     }
 
     @discardableResult
@@ -43,7 +48,7 @@ private final class GitSandbox {
             .trimmingCharacters(in: .newlines)
     }
 
-    func activate() throws { try takeover.activate(helper: helper, include: bridge, holding: serviceLock()) }
+    func activate() throws { try takeover.activate(helper: helper, holding: serviceLock()) }
     func withdraw() throws { try takeover.withdraw(holding: serviceLock()) }
 
     func serviceLock() throws -> Int32 {
@@ -62,6 +67,29 @@ private final class GitSandbox {
 }
 
 final class GitConfigurationTests: XCTestCase {
+    func testBundledIncludeAndWrongInstallationPath() throws {
+        let box = try GitSandbox(useInstalledPath: true)
+        let config = ["config", "--file", box.bridge.path, "--no-includes"]
+        XCTAssertEqual(try box.git(config + ["--name-only", "--list"]), "gpg.ssh.program")
+        XCTAssertEqual(try box.git(config + ["gpg.ssh.program"]), "/Applications/YubiKeyCodeSign.app/Contents/MacOS/git-ssh-sign")
+        XCTAssertThrowsError(try box.activate()) { XCTAssertTrue($0.localizedDescription.contains("/Applications/")) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: box.global.path))
+    }
+
+    func testStatusDoesNotReadPrivateSession() throws {
+        let box = try GitSandbox()
+        try box.git(["init", "-q"])
+        try box.activate()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: box.legacyProfile.path))
+        // Git must not even parse a leftover session file.
+        try Data("[invalid".utf8).write(to: box.legacyProfile)
+        try box.git(["status", "--porcelain"])
+        let origin = try box.git(["config", "--null", "--show-origin", "gpg.ssh.program"])
+        XCTAssertEqual(origin, "file:\(box.bridge.path)\0\(box.helper.path)\0")
+        try box.withdraw()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: box.legacyProfile.path))
+    }
+
     func testGlobalSessionAndRepositoryPrecedence() throws {
         let box = try GitSandbox()
         let work = box.root.appendingPathComponent("work")
@@ -79,7 +107,6 @@ final class GitConfigurationTests: XCTestCase {
         try box.git(["config", "--global", "includeIf.gitdir:\(work.path)/.path", team.path])
 
         try box.activate()
-        XCTAssertEqual(try box.git(["config", "--file", box.takeover.profile.path, "--name-only", "--list"]), "gpg.ssh.program")
         XCTAssertEqual(try box.git(["config", "gpg.format"], in: own), "openpgp")
         XCTAssertEqual(try box.git(["config", "user.signingkey"], in: own), "ORIGINAL")
         XCTAssertEqual(try box.git(["config", "gpg.ssh.program"], in: own), box.helper.path)
@@ -115,12 +142,12 @@ final class GitConfigurationTests: XCTestCase {
         let lock = box.global.appendingPathExtension("lock")
         try Data("other git operation".utf8).write(to: lock)
         XCTAssertThrowsError(try box.withdraw())
-        XCTAssertFalse(FileManager.default.fileExists(atPath: box.takeover.profile.path))
-        XCTAssertThrowsError(try box.git(["config", "--get", "gpg.ssh.program"]))
+        // The static include stays in effect until cleanup can take the Git lock.
+        XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), box.helper.path)
         XCTAssertEqual(try String(contentsOf: lock, encoding: .utf8), "other git operation")
         try FileManager.default.removeItem(at: lock)
         // A kill in the middle of our own atomic update can also leave a lock.
-        let journal = box.takeover.profile.deletingLastPathComponent().appendingPathComponent("git-include.json")
+        let journal = box.support.appendingPathComponent("git-include.json")
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
         let transaction = try XCTUnwrap(fields["transaction"] as? String)
         let temp = box.root.appendingPathComponent(".yksign-" + transaction)
@@ -168,7 +195,7 @@ final class GitConfigurationTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: dotfiles)
         let config = GitSigningConfiguration(runtime: box.runtime, environment: box.env)
         let fd = try box.serviceLock()
-        try config.activate(helper: box.helper, include: box.bridge, holding: fd)
+        try config.activate(helper: box.helper, holding: fd)
         XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), box.helper.path)
         try config.withdraw(holding: fd)
         XCTAssertEqual(try box.git(["config", "gpg.ssh.program"]), "default-signer")
@@ -215,9 +242,12 @@ final class GitConfigurationTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: calls.path))
 
         try box.git(["config", "--global", "user.signingkey", "PGP-B"])
-        // A profile left by the previous version also selected the format and key.
-        try box.git(["config", "--file", box.takeover.profile.path, "gpg.format", "ssh"])
-        try box.git(["config", "--file", box.takeover.profile.path, "user.signingkey", active.path])
+        // Simulate an older bundle with a nested include that also selected the format and key.
+        try box.git(["config", "--file", box.bridge.path, "--unset", "gpg.ssh.program"])
+        try box.git(["config", "--file", box.bridge.path, "include.path", box.legacyProfile.path])
+        try box.git(["config", "--file", box.legacyProfile.path, "gpg.ssh.program", box.helper.path])
+        try box.git(["config", "--file", box.legacyProfile.path, "gpg.format", "ssh"])
+        try box.git(["config", "--file", box.legacyProfile.path, "user.signingkey", active.path])
         box.stopOwner()
         // The first Git already selected SSH. Even a leftover working socket
         // may not sign after its owning service died.

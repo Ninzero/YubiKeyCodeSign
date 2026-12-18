@@ -190,8 +190,7 @@ package enum GitSigner {
         if configuredKey == nil && route.issue != .noSession {
             print("需要实际签名请求才能确定路由。")
         } else if let issue = route.issue ?? checkAgent(runtime, expected: requested) {
-            let config = GitSigningConfiguration(runtime: runtime)
-            if let fallback = try? SSHFallback(profile: config.profile) {
+            if let fallback = try? SSHFallback() {
                 print("预计转交 " + fallback.program + " · " + issue.explanation)
             }
         } else {
@@ -223,7 +222,7 @@ package enum GitSigner {
             if signing {
                 SigningHistory.record(.unsupportedRequest, requested: nil, active: nil, in: runtime)
             }
-            try SSHFallback(profile: config.profile).run(args)
+            try SSHFallback().run(args)
         }
         let route = HardwareRoute(requested: SSHKey.fromFile(request.key), runtime: runtime)
         func record(_ reason: SigningReason) {
@@ -231,7 +230,7 @@ package enum GitSigner {
         }
         func useFallback(_ reason: SigningReason) throws -> Never {
             record(reason)
-            do { try SSHFallback(profile: config.profile).run(args) }
+            do { try SSHFallback().run(args) }
             catch { record(.fallbackUnavailable); throw error }
         }
         // The agent protocol cannot distinguish an explicit refusal, an ambiguous

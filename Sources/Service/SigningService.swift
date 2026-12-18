@@ -150,9 +150,7 @@ final class SigningService {
         do {
             if gitEnabled, gitServer != nil {
                 let bin = executable.deletingLastPathComponent()
-                try git.activate(helper: bin.appendingPathComponent("git-ssh-sign"),
-                                 include: bin.deletingLastPathComponent().appendingPathComponent("Resources/git-signing.inc"),
-                                 holding: instanceLock)
+                try git.activate(helper: bin.appendingPathComponent("git-ssh-sign"), holding: instanceLock)
             } else {
                 try git.withdraw(holding: instanceLock)
             }

@@ -12,11 +12,12 @@ func executeSigner(_ program: URL, arguments: [String]) throws -> Never {
 struct SSHFallback {
     let program: String
 
-    init(profile: URL) throws {
+    init() throws {
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let settings = try GitSigningSettings(excluding: GitSigningConfiguration.include(for: executable))
         // Older releases instructed users to directly configure this binary. Such
         // configurations never recorded a prior signer and used 1Password.
-        let settings = try GitSigningSettings(excluding: profile)
-        if GitSigningSettings.isAppSigner(settings.program, executable: URL(fileURLWithPath: CommandLine.arguments[0])) {
+        if GitSigningSettings.isAppSigner(settings.program, executable: executable) {
             program = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
         } else {
             program = settings.program

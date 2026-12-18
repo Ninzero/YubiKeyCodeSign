@@ -1,15 +1,15 @@
 import Darwin
 import Foundation
 
-/// The SSH signing program selected by Git, optionally ignoring the App's profile.
+/// The SSH signing program selected by Git, optionally ignoring the App's bundled include.
 package struct GitSigningSettings {
     package private(set) var program = "ssh-keygen"
 
-    package init(excluding profile: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
-        try self.init(file: nil, excluding: profile, environment: environment, neutral: false)
+    package init(excluding include: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        try self.init(file: nil, excluding: include, environment: environment, neutral: false)
     }
 
-    fileprivate init(file: URL? = nil, excluding profile: URL? = nil, environment: [String: String], neutral: Bool) throws {
+    fileprivate init(file: URL? = nil, excluding include: URL? = nil, environment: [String: String], neutral: Bool) throws {
         var args = file.map { ["--file", $0.path] } ?? []
         args.append("--includes")
         args += ["--null", "--show-origin", "--get-all", "gpg.ssh.program"]
@@ -17,7 +17,7 @@ package struct GitSigningSettings {
         if result.status == 1 { return }
         guard result.status == 0 else { throw ServiceError("无法读取 Git 签名配置（Git \(result.status)）。") }
         let fields = result.output.split(separator: 0, omittingEmptySubsequences: false).dropLast()
-        let excluded = profile?.standardizedFileURL.resolvingSymlinksInPath().path
+        let excluded = include?.standardizedFileURL.resolvingSymlinksInPath().path
         for i in stride(from: 0, to: fields.count, by: 2) {
             guard i + 1 < fields.count else { throw ServiceError("Git 配置来源不完整。") }
             let origin = String(decoding: fields[i], as: UTF8.self)
@@ -87,7 +87,8 @@ package struct GitSigningConfiguration {
     package let runtime: URL
     private let support: URL
     private let environment: [String: String]
-    package var profile: URL { support.appendingPathComponent("git-session.config") }
+    // Only used to remove session files left behind by older releases.
+    private var legacyProfile: URL { support.appendingPathComponent("git-session.config") }
     private var receipt: URL { support.appendingPathComponent("git-include.json") }
 
     package init(runtime: URL = SigningHistory.runtime,
@@ -160,28 +161,34 @@ package struct GitSigningConfiguration {
         return "\"\(escaped)\""
     }
 
-    package func activate(helper: URL, include: URL, holding lock: Int32) throws {
+    package static func include(for helper: URL) -> URL {
+        helper.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/git-signing.inc")
+    }
+
+    package func activate(helper: URL, holding lock: Int32) throws {
+        let include = Self.include(for: helper)
         try withdraw(holding: lock)
         let fm = FileManager.default
         guard fm.isExecutableFile(atPath: helper.path), fm.isReadableFile(atPath: include.path) else {
             throw ServiceError("应用内的 Git 签名入口或配置文件不完整。")
         }
+        let bundled = try GitSigningSettings(file: include, environment: environment, neutral: true)
+        guard bundled.program == helper.path else {
+            throw ServiceError("Git 接管需要将应用安装到 /Applications/YubiKeyCodeSign.app，请移至该位置后重新启动。")
+        }
         try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard SigningHistory.isPrivateDirectory(support) else { throw ServiceError("应用的 Git 配置目录权限无效。") }
-        let original = try GitSigningSettings(environment: environment, neutral: true)
+        let original = try GitSigningSettings(excluding: include, environment: environment, neutral: true)
         if GitSigningSettings.isAppSigner(original.program, executable: helper) {
             throw ServiceError("Git 仍直接使用旧版 git-ssh-sign。请先把全局 gpg.ssh.program 恢复为原 SSH 程序，使用 Git 默认程序时可移除旧值，再重新开启接管。")
         }
 
         let logicalFile = globalFile()
         let file = logicalFile.resolvingSymlinksInPath()
-        let reference = include.path
-        let content = try "[gpg \"ssh\"]\n\tprogram = \(quoted(helper.path))\n"
-        // Journal before publishing anything. Git ignores a missing include.
-        let record = Registration(file: file.path, logicalFile: logicalFile.path, include: reference, transaction: UUID())
+        // Journal ownership before publishing the global include.
+        let record = Registration(file: file.path, logicalFile: logicalFile.path, include: include.path, transaction: UUID())
         try JSONEncoder().encode(record).write(to: receipt, options: .atomic)
         do {
-            try Data(content.utf8).write(to: profile, options: .atomic)
             try updateReference(record, adding: helper, holding: lock)
             let effective = try GitSigningSettings(environment: environment, neutral: true)
             guard effective.program == helper.path else { throw ServiceError("Git 全局 SSH 签名程序已变化，请重试接管。") }
@@ -265,7 +272,7 @@ package struct GitSigningConfiguration {
             let result = try gitConfig(["--file", draft.path, "--no-includes", "--fixed-value", "--unset-all", "include.path", record.include],
                                        environment: environment, holding: serviceLock)
             guard (result.status == 0 || result.status == 5), try !contains(record.include, in: draft) else {
-                throw ServiceError("签名覆盖已撤下，Git 引用尚未清理。请检查 \(file.path) 后重试。")
+                throw ServiceError("Git 签名引用尚未清理。请检查 \(file.path) 后重试。")
             }
             let edited = try Data(contentsOf: draft)
             if edited.isEmpty && record.createdFile {
@@ -281,7 +288,7 @@ package struct GitSigningConfiguration {
     }
 
     // Try before conditional includes first. If later unconditional settings
-    // would mask the profile, let Git's own parser select the next position.
+    // would mask the include, let Git's own parser select the next position.
     private static func insertionPoints(in data: Data) -> [Int] {
         var positions: [Int] = []
         var position = data.startIndex
@@ -300,9 +307,9 @@ package struct GitSigningConfiguration {
     }
 
     package func withdraw(holding lock: Int32) throws {
-        guard try Self.exists(receipt) || Self.exists(profile) else { return }
+        guard try Self.exists(receipt) || Self.exists(legacyProfile) else { return }
         guard SigningHistory.isPrivateDirectory(support) else { throw ServiceError("应用的 Git 配置目录权限无效。") }
-        if unlink(profile.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if unlink(legacyProfile.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard try Self.exists(receipt) else { return }
         let record = try JSONDecoder().decode(Registration.self, from: Data(contentsOf: receipt))
         try record.removeTemporaryFiles()
@@ -341,9 +348,9 @@ package struct GitSigningConfiguration {
     /// The kernel releases this flock on exit, including SIGKILL. A sandbox
     /// denying socket access must never be mistaken for a dead service.
     package func recoverIfAbandoned() throws -> Bool {
-        guard try Self.exists(receipt) || Self.exists(profile), let fd = try acquireServiceLock() else { return false }
+        guard try Self.exists(receipt) || Self.exists(legacyProfile), let fd = try acquireServiceLock() else { return false }
         defer { close(fd) }
-        guard try Self.exists(receipt) || Self.exists(profile) else { return false }
+        guard try Self.exists(receipt) || Self.exists(legacyProfile) else { return false }
         try withdraw(holding: fd)
         return true
     }

@@ -82,35 +82,23 @@ final class SSHAlgorithmTests: XCTestCase {
     }
 
     func testGitRoutesSignedCommitsAndTagsForEveryAlgorithm() async throws {
-        let temp = try TestDirectory()
-        defer { withExtendedLifetime(temp) {} }
-        let root = temp.url, active = root.appendingPathComponent("active.pub"), allowed = root.appendingPathComponent("allowed")
-        let fixture = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("RouterFixture")
-        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let env = ["HOME": root.path, "TMPDIR": root.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_GLOBAL": root.appendingPathComponent(".gitconfig").path, "ROUTER_TEST_RUNTIME": root.path,
-                   "GIT_AUTHOR_NAME": "Tester", "GIT_COMMITTER_NAME": "Tester",
-                   "GIT_AUTHOR_EMAIL": "test@example.org", "GIT_COMMITTER_EMAIL": "test@example.org"]
-        @discardableResult func git(_ args: [String]) throws -> String {
-            try String(decoding: runCommand("/usr/bin/git", args, in: root, env: env), as: UTF8.self)
-                .trimmingCharacters(in: .newlines)
-        }
+        let box = try GitSandbox()
+        box.env["TMPDIR"] = box.root.path
+        let active = box.runtime.appendingPathComponent("active.pub"), allowed = box.root.appendingPathComponent("allowed")
+        @discardableResult func git(_ args: [String]) throws -> String { try box.git(args) }
         // A bare repo needs no worktree or index. No fallback signer or ambient
         // SSH agent can supply a signature if the hardware route breaks.
         try git(["init", "--bare", "--template=", "-q"])
         try git(["config", "--global", "gpg.ssh.program", "/usr/bin/false"])
         try git(["config", "gpg.format", "ssh"])
         try git(["config", "gpg.ssh.allowedSignersFile", allowed.path])
-        let config = GitSigningConfiguration(runtime: root, environment: env)
-        let lock = try XCTUnwrap(config.acquireServiceLock())
-        defer { close(lock) }
-        try config.activate(helper: fixture, include: project.appendingPathComponent("Resources/git-signing.inc"), holding: lock)
+        try box.activate()
         let tree = try git(["mktree"])
         for (index, algorithm) in KeyAlgorithm.allCases.enumerated() {
             let signer = try TestSigner(algorithm), tag = "signed-" + algorithm.rawValue
             try Data(signer.key.line.utf8).write(to: active)
             try Data(("tester namespaces=\"git\" " + signer.key.line + "\n").utf8).write(to: allowed)
-            let server = try await gitAgent(signer, socket: root.appendingPathComponent("agent.sock"))
+            let server = try await gitAgent(signer, socket: box.runtime.appendingPathComponent("agent.sock"))
             let commit: String
             do {
                 commit = try git(["-c", "user.signingkey=" + active.path, "commit-tree", "-S", tree, "-m", tag])
@@ -119,9 +107,9 @@ final class SSHAlgorithmTests: XCTestCase {
             await server.stop()
             try git(["verify-commit", commit])
             try git(["verify-tag", tag])
-            XCTAssertEqual(SigningHistory.recent(in: root).map(\.reason), Array(repeating: .signed, count: 2 * (index + 1)))
+            XCTAssertEqual(SigningHistory.recent(in: box.runtime).map(\.reason), Array(repeating: .signed, count: 2 * (index + 1)))
         }
-        try config.withdraw(holding: lock)
+        try box.withdraw()
     }
 
     private func checkSignaturesAndLogin(_ signer: TestSigner) throws {

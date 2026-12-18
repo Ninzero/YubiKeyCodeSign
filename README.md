@@ -111,7 +111,9 @@ ssh -G -T github.com | grep -E '^(hostname|port|identityagent|identityfile|ident
 
 ## Git 配置如何接管和恢复
 
-开启 Git 接管且已绑定的签名密钥就绪时，服务启动 Git 签名接口，向用户的全局 Git 配置加入一条 `include.path`。它指向安装包中的 `Contents/Resources/git-signing.inc`，后者读取当前用户的私有配置片段。片段只设置 `gpg.ssh.program`。关闭 Git 接管、解除 Git 绑定、暂停本次授权、拔出钥匙或正常退出时，服务停止该接口，撤下片段并清理自己添加的引用。移走应用后，Git 会跳过缺失的包含文件。
+Git 接管要求应用安装在 `/Applications/YubiKeyCodeSign.app`。开启接管且已绑定的签名密钥就绪时，服务核对签名入口的路径，向全局 Git 配置加入一条指向应用内 `Contents/Resources/git-signing.inc` 的 `include.path`。该文件直接设置 `gpg.ssh.program`。因此 `git status` 等普通操作无需读取应用的私有目录。沙盒内实际签名仍需能够执行签名程序并访问签名服务。
+
+关闭 Git 接管、解除 Git 绑定、暂停本次授权、拔出钥匙或正常退出时，服务停止 Git 签名接口，移除自己添加的引用。用户手动添加的引用会保留。移走应用后，Git 会跳过缺失的包含文件。升级时，服务会清理旧版残留的 `git-session.config`。
 
 `gpg.format` 和 `user.signingkey` 始终由 Git 按原有优先级读取。OpenPGP 和 X.509 仓库继续使用各自的签名程序。要在某个仓库使用 YubiKey，可以按下面的示例配置，并将路径换成自己保存的 Git 签名公钥文件。
 
@@ -132,7 +134,7 @@ git config --local user.signingkey ~/.ssh/yubikey-git.pub
 | 请求参数不支持、公钥不匹配或无法读取、签名服务不可达或未列出该公钥、输入文件无法打开或目标 `.sig` 已存在 | Helper 将 Git 的原始参数交给原 SSH 签名程序。能否签成由该程序及其可用密钥决定。 |
 | 预检通过，开始尝试硬件签名 | 按密钥策略授权。取消、PIN 错误、触摸超时、读卡器繁忙、拔出钥匙或签名输出失败都会使本次签名失败，不会改用其他程序重签。 |
 
-如果菜单进程或服务单独中断，另一方会尝试清理。突然断电可能留下活动片段。如果重启后 Git 先于应用使用了片段中的 SSH 签名程序，签名入口会检查服务实例锁，清理失效的接管并提示重新提交。
+如果菜单进程或服务单独中断，另一方会尝试清理。突然断电或全局 Git 配置被锁定时，引用可能暂时保留。若服务已退出，下次通过该入口签名时，签名程序会检查服务实例锁，清理失效的接管并提示重新提交。
 
 ### 从旧版迁移
 
