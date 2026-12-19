@@ -24,7 +24,10 @@ extension SigningMenu {
                 items += [note("锁屏期间暂停 SSH 登录"), .separator()]
             case .failed(let error):
                 items += [note(error), .separator()]
-            case .ready: break
+            case .ready:
+                if status.needsConfigUpdate {
+                    items += [note("重新保存白名单后，首次连接可确认服务器指纹"), .separator()]
+                }
             }
             items.append(command("本次 SSH 签名记录…") { $0.showSSHHistory() })
             if status.phase != .noHosts {

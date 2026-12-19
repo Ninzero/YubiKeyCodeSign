@@ -46,7 +46,7 @@ enum LoginHostFile {
     }
 
     enum Loaded: Equatable {
-        case active(LoginHostList)
+        case active(LoginHostList, needsConfigUpdate: Bool = false)
         case pendingConfirmation(LoginHostList)
     }
 
@@ -77,9 +77,16 @@ enum LoginHostFile {
             }
             return .pendingConfirmation(try LoginHostList(Set(names).sorted().joined(separator: "\n")))
         }
-        guard let hosts = try? LoginHostList(text),
-              try encode(hosts, key: key, signature: signature) == data else { throw invalid }
-        return .active(hosts)
+        guard let hosts = try? LoginHostList(text) else { throw invalid }
+        let expected = try encode(hosts, key: key, signature: signature)
+        if data == expected { return .active(hosts) }
+
+        // Both v2 templates sign the same host list. Reconstruct the old rules
+        // from verified names, never by normalizing the file being checked.
+        let previous = String(decoding: expected, as: UTF8.self)
+            .replacingOccurrences(of: "\n    PreferredAuthentications publickey\n", with: "\n    BatchMode yes\n")
+        guard data.elementsEqual(previous.utf8) else { throw invalid }
+        return .active(hosts, needsConfigUpdate: true)
     }
 
     @MainActor static func save(_ edit: LoginHostEdit, to file: URL, key: Data,

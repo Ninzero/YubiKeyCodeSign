@@ -43,6 +43,7 @@ package struct LoginStatus: Codable, Equatable, Sendable {
         return false
     }
     package var editor: LoginHostEdit?
+    package var needsConfigUpdate = false
     package var savingHosts = false
     package var hostSaveError: String?
     package var recent: [String] = []
@@ -103,7 +104,7 @@ package struct LoginHostList: Equatable, Sendable {
                 IdentitiesOnly yes
                 AddKeysToAgent no
                 ForwardAgent no
-                BatchMode yes
+                PreferredAuthentications publickey
             Match all
 
             """

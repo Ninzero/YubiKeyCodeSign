@@ -246,6 +246,49 @@ final class SSHLoginTests: XCTestCase {
         XCTAssertFalse(current.contains("Old directives"))
     }
 
+    @MainActor func testSignedBatchModeHostsStayActiveUntilExplicitSave() async throws {
+        let temp = try TestDirectory(), f = LoginFixture()
+        defer { withExtendedLifetime(temp) {} }
+        let file = temp.url.appendingPathComponent("ssh-login.conf")
+        let hosts = try LoginHostList("github.com\ngitlab.com")
+        let payload = Data("YubiKeyCodeSign SSH server allowlist v2\0".utf8)
+            + Data(SHA256.hash(data: Data(hosts.text.utf8)))
+        let signature = try f.login.signature(for: payload).base64EncodedString()
+        let helper = "/Applications/YubiKeyCodeSign.app/Contents/MacOS/yksign-agent"
+        let path = "/private/tmp/io.ninzero.YubiKeyCodeSign.%i"
+        let old = "# YubiKeyCodeSign SSH v2 \(signature)\n# github.com\n# gitlab.com\n\n" + hosts.routes.map { route in
+            """
+            Match originalhost \(route.host) exec "test -x \(helper) && exec \(helper) --login-ready \(LoginSettings.fingerprint(f.key)) \(route.id)"
+                IdentityAgent \(path)/login-\(route.id).sock
+                IdentityFile \(path)/login.pub
+                IdentitiesOnly yes
+                AddKeysToAgent no
+                ForwardAgent no
+                BatchMode yes
+            Match all
+
+            """
+        }.joined()
+        let first = try XCTUnwrap(old.range(of: "BatchMode yes"))
+        for changed in [old.replacingCharacters(in: first, with: "PreferredAuthentications publickey"),
+                        old.replacingOccurrences(of: "BatchMode yes", with: "BatchMode no"),
+                        old.replacingOccurrences(of: "github.com", with: "other.invalid")] {
+            try Data(changed.utf8).write(to: file)
+            XCTAssertThrowsError(try LoginHostFile.load(from: file, key: f.key))
+        }
+        try Data(old.utf8).write(to: file)
+        XCTAssertThrowsError(try LoginHostFile.load(from: file, key: f.host))
+        XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(hosts, needsConfigUpdate: true))
+        XCTAssertEqual(try Data(contentsOf: file), Data(old.utf8))
+
+        let edit = LoginHostEdit(session: UUID(), text: hosts.text)
+        try await LoginHostFile.save(edit, to: file, key: f.key, authorize: { edit.session }) { try f.login.signature(for: $0) }
+        XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(hosts))
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(saved.contains("BatchMode"))
+        XCTAssertTrue(saved.contains("PreferredAuthentications publickey"))
+    }
+
     @MainActor func testOnlyAPairedUnlockedKeyOnAnUnlockedConsoleGrantsEdits() throws {
         var access = LoginHostAccess()
         for (unlocked, paired, console) in [(false, true, true), (true, false, true), (true, true, false)] {
@@ -330,6 +373,8 @@ final class SSHLoginTests: XCTestCase {
             IdentityAgent "/tmp/original agent.sock"
         Host backup
             IdentityAgent /tmp/other.sock
+            BatchMode yes
+            StrictHostKeyChecking yes
         Host unrelated
             IdentityFile /tmp/original-key
         Host *
@@ -357,11 +402,17 @@ final class SSHLoginTests: XCTestCase {
             let route = try XCTUnwrap(list.routes.first { $0.host == host })
             XCTAssertTrue(selected.contains("identityagent /private/tmp/io.ninzero.YubiKeyCodeSign.\(getuid())/login-\(route.id).sock"))
             XCTAssertTrue(selected.contains("identitiesonly yes"))
-            XCTAssertTrue(selected.contains("batchmode yes"))
+            XCTAssertTrue(selected.split(separator: "\n").contains("preferredauthentications publickey"))
             XCTAssertTrue(selected.contains("forwardagent no"))
             if host == "primary" {
                 XCTAssertTrue(selected.contains("port 443"))
                 XCTAssertTrue(selected.contains("hostname git.example.invalid"))
+                XCTAssertTrue(selected.contains("batchmode no"))
+                XCTAssertTrue(selected.contains("stricthostkeychecking ask"))
+            } else {
+                XCTAssertTrue(selected.contains("batchmode yes"))
+                let strict = try XCTUnwrap(baseline.split(separator: "\n").first { $0.hasPrefix("stricthostkeychecking ") })
+                XCTAssertTrue(selected.split(separator: "\n").contains(strict))
             }
         }
     }
@@ -457,7 +508,7 @@ final class SSHLoginTests: XCTestCase {
         try Data(script.utf8).write(to: probe)
         XCTAssertEqual(chmod(probe.path, 0o700), 0)
         func connect(_ hosts: LoginHostList, expect file: String, bypassProbe: Bool = false,
-                     loginKey: Data? = nil) throws {
+                     loginKey: Data? = nil, askpass: URL? = nil) throws {
             let fp = LoginSettings.fingerprint(loginKey ?? f.key)
             let override = try hosts.snippet(fingerprint: fp)
                 .replacingOccurrences(of: "/private/tmp/io.ninzero.YubiKeyCodeSign.%i", with: root.path)
@@ -468,18 +519,23 @@ final class SSHLoginTests: XCTestCase {
                 User fixture
                 IdentityAgent \(root.path)/original.sock
                 IdentitiesOnly yes
-                BatchMode yes
+                \(askpass == nil ? "BatchMode yes" : "")
                 UserKnownHostsFile \(root.path)/known
                 GlobalKnownHostsFile none
-                StrictHostKeyChecking yes
+                StrictHostKeyChecking \(askpass == nil ? "yes" : "ask")
                 UpdateHostKeys no
                 ProxyCommand "\(node)" \(root.path)/peer.cjs \(root.path)/host \(root.path)/\(file)
             """
             // Explicit public file to avoid even probing the user's defaults.
             let configFile = root.appendingPathComponent("config")
             try Data((config + "\n    IdentityFile \(root.path)/backup.pub\n").utf8).write(to: configFile)
+            var environment = ["NODE_PATH": modules]
+            if let askpass {
+                environment["SSH_ASKPASS_REQUIRE"] = "force"
+                environment["SSH_ASKPASS"] = askpass.path
+            }
             let data = try runCommand("/usr/bin/ssh", ["-T", "-F", configFile.path, "login.invalid", "test"],
-                                      in: root, env: ["NODE_PATH": modules])
+                                      in: root, env: environment)
             XCTAssertEqual(String(decoding: data, as: UTF8.self), "verified")
         }
         let agent = await LoginAgent(runtime: root, probePath: "/usr/bin/ssh-add")
@@ -498,7 +554,22 @@ final class SSHLoginTests: XCTestCase {
             let pub = try String(contentsOf: host.appendingPathExtension("pub"), encoding: .utf8)
             let known = root.appendingPathComponent("known")
             if options == ["-t", "ed25519"] {
-                try Data(("login.invalid " + pub).utf8).write(to: known)
+                // First contact must ask about the isolated peer before the agent signs.
+                let askpass = root.appendingPathComponent("confirm-host")
+                let fingerprint = LoginSettings.fingerprint(try XCTUnwrap(SSHKey(line: pub)).blob)
+                let confirm = """
+                #!/bin/sh
+                case "$1" in
+                    *"\(fingerprint)"*) echo yes ;;
+                    *) exit 1 ;;
+                esac
+                """
+                try Data(confirm.utf8).write(to: askpass)
+                XCTAssertEqual(chmod(askpass.path, 0o700), 0)
+                XCTAssertThrowsError(try connect(hosts, expect: "login.pub"))
+                try connect(hosts, expect: "login.pub", askpass: askpass)
+                let trusted = try runCommand("/usr/bin/ssh-keygen", ["-F", "login.invalid", "-lf", known.path], in: root)
+                XCTAssertTrue(String(decoding: trusted, as: UTF8.self).contains(fingerprint))
                 // Direct access to the right socket from another ssh process must fail.
                 XCTAssertThrowsError(try connect(hosts, expect: "login.pub", bypassProbe: true))
                 try connect(LoginHostList("other.invalid"), expect: "backup.pub")

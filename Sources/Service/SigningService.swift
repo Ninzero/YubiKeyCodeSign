@@ -650,7 +650,7 @@ final class SigningService {
             guard let old = previousLoginKey, old != key,
                   let oldList = try? LoginHostFile.load(from: loginHostFile, key: old) else { throw error }
             switch oldList {
-            case .active(let list), .pendingConfirmation(let list): loaded = .pendingConfirmation(list)
+            case .active(let list, _), .pendingConfirmation(let list): loaded = .pendingConfirmation(list)
             }
         }
         switch loaded {
@@ -658,7 +658,9 @@ final class SigningService {
             loginHostText = draft.text
             loginStatus.phase = .confirmHosts
             return
-        case .active(let list): hosts = list
+        case .active(let list, let needsConfigUpdate):
+            hosts = list
+            loginStatus.needsConfigUpdate = needsConfigUpdate
         }
         loginHostText = hosts.text
         guard !hosts.routes.isEmpty else {

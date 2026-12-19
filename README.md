@@ -86,16 +86,20 @@ github.com
 
 应用只在用户保存时写入自己的 `ssh-login.conf`，不会改写 `~/.ssh/config`、全局 `SSH_AUTH_SOCK`、`known_hosts` 或 1Password 设置。[OpenSSH](https://man.openbsd.org/ssh_config.5#Match) 优先采用最先匹配的 `IdentityAgent`。新连接先由 `Match originalhost` 匹配别名，再运行 `yksign-agent --login-ready` 检查该别名对应的 socket、`login.pub` 和服务列出的登录公钥。探测不会签名、提交 PIN 或占用读卡器。
 
+**从使用 `BatchMode yes` 的版本升级时**，已验签的域名白名单仍按旧配置生效。打开“SSH 登录 → 服务器白名单…”，核对后点一次“保存”即可更新配置，无需重新添加主机。
+
+首次连接新主机时，请在交互式终端中运行 `ssh`。OpenSSH 默认会询问是否信任服务器。通过可信渠道核对服务器指纹，确认一致后再输入 `yes`，由 OpenSSH 将主机密钥写入 `known_hosts`。应用会保留你设置的 `BatchMode` 和 `StrictHostKeyChecking`。如果禁止交互或要求预先信任主机，请先按自己的 SSH 策略登记主机密钥。
+
 | 建立新连接时的状态 | 认证方式 |
 | --- | --- |
-| 别名已登记，登录密钥通过预检 | 选择对应的 agent 和 `login.pub`，关闭 agent 转发和 OpenSSH 交互提示。应用仍可提示输入 PIN 或触摸 |
+| 别名已登记，登录密钥通过预检 | 选择对应的 agent 和 `login.pub`，关闭 agent 转发，通过 `PreferredAuthentications publickey` 只尝试公钥认证。应用仍可提示输入 PIN 或触摸 |
 | 名单为空或待确认、别名未登记、没插钥匙、未完成 Once 授权、暂停或关闭接管、应用退出或探测失败 | 沿用该主机原有设置，包括 1Password 的授权提示和原有密钥文件 |
 | OpenSSH 拒绝服务器的主机密钥 | 连接终止。请按原有 SSH 信任策略核实服务器身份 |
 
 原配置中已有的 `IdentityFile` 会累加，命令行参数也可能覆盖配置。用以下只读命令对比开启和关闭接管时的实际选择，将主机名替换为自己的别名。
 
 ```sh
-ssh -G -T github.com | grep -E '^(hostname|port|identityagent|identityfile|identitiesonly|batchmode|forwardagent) '
+ssh -G -T github.com | grep -E '^(hostname|port|identityagent|identityfile|identitiesonly|preferredauthentications|batchmode|stricthostkeychecking|forwardagent) '
 ```
 
 回退发生在**建立连接前**。探测完成后取消授权、触摸超时、拔出设备、读卡器繁忙、服务器拒绝公钥或要求交互式 MFA 时，本次登录可能失败。应用不会在同一连接中切换到 1Password。可关闭 SSH 接管再建立新连接。移除 Include 即可撤销配置。已建立的连接及其复用会话不会因拔出钥匙而断开。
