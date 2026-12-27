@@ -5,6 +5,39 @@ import XCTest
 
 @MainActor
 final class RecoveryTests: XCTestCase {
+    func testRevokingAndGrantingOnceNeverRestartsAPausedUse() throws {
+        let key = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: 1, count: 32))
+        let once = try XCTUnwrap(KeyBinding(slot: .authentication, key: key, pin: .once, touch: .never))
+        let bindings = KeyBindings(git: once, login: once)
+        let running = PINOnceUses(bindings: bindings, git: .paired(key), ssh: .paired(key))
+        XCTAssertEqual(running.running, [.git, .login])
+        let paused = PINOnceUses(bindings: bindings, git: .paused, ssh: .paired(key))
+        XCTAssertEqual(paused.running, [.login])
+        let cleared = PINOnceUses(bindings: bindings, git: .paused, ssh: .needsPIN)
+        XCTAssertEqual(cleared.waiting, [.login])
+        XCTAssertEqual(cleared.verificationTarget(requested: true), .login)
+        let bothPaused = PINOnceUses(bindings: bindings, git: .paused, ssh: .paused)
+        XCTAssertNil(bothPaused.verificationTarget(requested: false))
+        XCTAssertNotNil(bothPaused.verificationTarget(requested: true))
+        XCTAssertTrue(bothPaused.running.isEmpty)
+        XCTAssertTrue(bothPaused.waiting.isEmpty)
+    }
+
+    func testOnlyOnceUsesParticipateInTheSharedGrant() throws {
+        let key = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: 1, count: 32))
+        let once = try XCTUnwrap(KeyBinding(slot: .signature, key: key, pin: .once, touch: .never))
+        for policy: PINPolicy in [.never, .always] {
+            let other = try XCTUnwrap(KeyBinding(slot: .authentication, key: key, pin: policy, touch: .never))
+            let bindings = KeyBindings(git: once, login: other)
+            let active = PINOnceUses(bindings: bindings, git: .paired(key), ssh: .paired(key))
+            XCTAssertEqual(active.running, [.git])
+            let cleared = PINOnceUses(bindings: bindings, git: .needsPIN, ssh: .paired(key))
+            XCTAssertEqual(cleared.waiting, [.git])
+            let invalid = PINOnceUses(bindings: bindings, git: .keyError("密钥已更改"), ssh: .paused)
+            XCTAssertNil(invalid.verificationTarget(requested: true))
+        }
+    }
+
     func testEachPINPolicyHasOnlyOneAllowedCredentialSource() async throws {
         var attempts: [String] = []
         for policy in [PINPolicy.never, .once, .always, .always, .never] {

@@ -14,7 +14,6 @@ extension ServiceStatus {
         case "starting": "正在连接"
         case "absent": "待插入"
         case "candidate": "待配对"
-        case "paused": "已暂停"
         case "error": "服务离线"
         default: "暂不可用"
         }
@@ -29,10 +28,22 @@ extension ServiceStatus {
         case nil, .checking: return "正在检查"
         case .unbound: return "待绑定"
         case .needsPIN: return "待输入 PIN"
+        case .paused: return "已暂停"
         case .keyError(let message): return message
         case .failed: return "暂不可用"
         case .paired: return nil
         }
+    }
+
+    var offersPIN: Bool {
+        let uses = PINOnceUses(bindings: bindings, git: git, ssh: ssh)
+        return pinAuthorization == .authorizing || uses.verificationTarget(requested: true) != nil
+    }
+
+    var canEnterPIN: Bool {
+        guard state == "ready", consoleUnlocked, pinAuthorization != .authorized else { return false }
+        if let interaction { return interaction.purpose == nil && interaction.sealingKey != nil }
+        return pinAuthorization == .idle && offersPIN
     }
 
     func gitSummary(enabled: Bool) -> String {
@@ -125,8 +136,10 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         if tracking && deviceAction.isHidden { return }
         switch status.state {
         case "candidate": setDeviceAction("配对此钥匙…", "link") { $0.pair() }
-        case "ready": setDeviceAction("暂停本次授权", "pause.circle") { $0.send(.lock) }
-        case "paused": setDeviceAction("恢复本次授权", "play.circle") { $0.send(.resume) }
+        case "ready" where status.pinAuthorization == .authorized:
+            setDeviceAction("取消授权", "lock") { $0.send(.revokePIN) }
+        case "ready" where status.offersPIN:
+            setDeviceAction("输入 PIN", "lock.open", enabled: status.canEnterPIN) { $0.enterPIN() }
         case "unavailable": setDeviceAction("重新检查钥匙", "arrow.clockwise") { $0.send(.refresh) }
         case "error": setDeviceAction("重新启动签名服务", "arrow.clockwise") { $0.start() }
         default:
@@ -135,8 +148,9 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         }
     }
 
-    private func setDeviceAction(_ title: String, _ symbol: String, _ action: @escaping (SigningModel) -> Void) {
-        deviceAction.isEnabled = true
+    private func setDeviceAction(_ title: String, _ symbol: String, enabled: Bool = true,
+                                 _ action: @escaping (SigningModel) -> Void) {
+        deviceAction.isEnabled = enabled
         guard deviceAction.title != title || deviceAction.isHidden else { return }
         deviceAction.isHidden = false
         deviceAction.title = title
@@ -188,6 +202,18 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         return item
     }
 
+    func pauseCommand(_ purpose: KeyPurpose, enabled: Bool) -> NSMenuItem {
+        let status = model.status
+        let slot = status[purpose]
+        let paused = slot == .paused
+        let available = enabled && status.state == "ready" && (paused ? status.consoleUnlocked : slot?.pairedKey != nil)
+        let token = status.token
+        return command(paused ? "恢复接管" : "暂停接管", enabled: available) { model in
+            guard model.status.token == token else { return }
+            model.send(paused ? .resume : .pause, purpose: purpose)
+        }
+    }
+
     private func generalOptions() -> [NSMenuItem] {
         let needsApproval = model.loginStatus == .requiresApproval
         var items = [command(needsApproval ? "打开登录项设置…" : "登录时启动",
@@ -209,15 +235,13 @@ final class SigningMenu: NSObject, NSMenuDelegate {
         items.append(note(binding.interaction))
         let status = model.status[purpose]
         switch status {
-        case .needsPIN:
-            items.append(command("输入 PIV PIN…", enabled: model.status.interaction == nil) { $0.send(.authorize) })
         case .keyError(let error), .failed(let error): items.append(note(error))
         case .checking: items.append(note("正在检查密钥"))
         default: break
         }
         items.append(command("复制已绑定公钥") { _ in copyToClipboard(binding.publicKey) })
         items.append(command("复制公钥指纹") { _ in copyToClipboard(binding.fingerprint) })
-        if status != nil {
+        if status != nil, status != .paused {
             items.append(command("重新检查 \(binding.slot.name)") { $0.send(.refreshKey, purpose: purpose) })
         }
         return items
@@ -225,6 +249,7 @@ final class SigningMenu: NSObject, NSMenuDelegate {
 
     private func gitOptions() -> [NSMenuItem] {
         var items = [command("接管 Git 签名", checked: model.managesGit) { $0.setManagesGit(!$0.managesGit) },
+                     pauseCommand(.git, enabled: model.managesGit),
                      NSMenuItem.separator()]
         items += slotOptions(.git)
         if let error = model.status.gitError {

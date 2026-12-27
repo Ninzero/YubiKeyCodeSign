@@ -68,7 +68,7 @@ enum ServiceMain {
                 if byte == 10 {
                     let command = try JSONDecoder().decode(Control.self, from: frame)
                     frame.removeAll(keepingCapacity: true) // ciphertext and public control fields only
-                    // Keep reading lock/EOF while a previous smart-card operation is suspended.
+                    // Keep reading revocations and EOF while a smart-card operation is suspended.
                     Task { await service.control(command) }
                 } else {
                     guard frame.count < Control.maxFrame else { throw ServiceError("控制消息过长。") }

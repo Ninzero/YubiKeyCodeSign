@@ -9,7 +9,7 @@ extension SigningMenu {
             var next = model.sshSettings
             next.enabled.toggle()
             model.setSSH(next)
-        }, NSMenuItem.separator()]
+        }, pauseCommand(.login, enabled: settings.enabled), NSMenuItem.separator()]
         items += slotOptions(.login)
         items.append(command("复制 SSH 配置") { _ in copyToClipboard(LoginHostList.include) })
         guard settings.enabled else { return items }

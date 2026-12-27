@@ -64,10 +64,12 @@ final class PINPanel: NSObject, NSWindowDelegate {
     }
 
     func show() {
-        panel.center()
+        // The model retains a submitted or cancelled panel until the service acknowledges it.
+        guard answer != nil else { return }
+        if !panel.isVisible { panel.center() }
         if let field {
             panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(field)
+            if field.currentEditor() == nil { panel.makeFirstResponder(field) }
         } else {
             panel.orderFrontRegardless()
         }

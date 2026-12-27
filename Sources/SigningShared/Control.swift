@@ -6,7 +6,7 @@ package struct ServiceError: LocalizedError {
 }
 
 package enum SlotStatus: Codable, Equatable, Sendable {
-    case checking, unbound, needsPIN
+    case checking, unbound, needsPIN, paused
     case paired(Data)
     case keyError(String)
     case failed(String)
@@ -14,6 +14,33 @@ package enum SlotStatus: Codable, Equatable, Sendable {
     package var pairedKey: Data? {
         if case .paired(let key) = self { return key }
         return nil
+    }
+}
+
+/// The shared PIN Once grant is independent of either key's current availability.
+package enum PINAuthorization: String, Codable, Sendable {
+    case idle, authorizing, authorized
+}
+
+/// Only running uses stop on revocation. Only waiting uses start after verification.
+package struct PINOnceUses {
+    package private(set) var running: [KeyPurpose] = []
+    package private(set) var waiting: [KeyPurpose] = []
+    private var paused: [KeyPurpose] = []
+
+    package init(bindings: KeyBindings, git: SlotStatus?, ssh: SlotStatus?) {
+        for purpose in KeyPurpose.allCases where bindings[purpose]?.pin == .once {
+            switch purpose == .git ? git : ssh {
+            case .paired: running.append(purpose)
+            case .needsPIN: waiting.append(purpose)
+            case .paused: paused.append(purpose)
+            default: break
+            }
+        }
+    }
+
+    package func verificationTarget(requested: Bool) -> KeyPurpose? {
+        waiting.first ?? (requested ? paused.first : nil)
     }
 }
 
@@ -37,9 +64,9 @@ package struct UserInteraction: Codable, Equatable, Sendable {
 package struct Control: Codable, Sendable {
     package static let maxFrame = 8192 // Includes up to 16 hostnames and JSON framing.
     package enum Operation: String, Codable, Sendable {
-        case pair, lock, resume, refresh, enableGit, disableGit
+        case pair, pause, resume, refresh, enableGit, disableGit
         case configureLogin, refreshKey, setLoginHosts, scanSlots, bind
-        case authorize, providePIN, cancelInteraction
+        case authorize, revokePIN, providePIN, cancelInteraction
     }
     package let op: Operation
     package let token: String
@@ -82,6 +109,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
     package let bindingError: String?
     package let savingBindings: Bool
     package let consoleUnlocked: Bool
+    package let pinAuthorization: PINAuthorization
     package let interaction: UserInteraction?
 
     package subscript(_ purpose: KeyPurpose) -> SlotStatus? { purpose == .git ? git : ssh }
@@ -91,7 +119,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
                  ssh: SlotStatus? = nil, login: LoginStatus? = nil, bindings: KeyBindings = .init(),
                  slots: [SlotInfo] = [], scanning: Bool = false, inventoryID: UUID? = nil,
                  bindingError: String? = nil, savingBindings: Bool = false, consoleUnlocked: Bool = true,
-                 interaction: UserInteraction? = nil) {
+                 pinAuthorization: PINAuthorization = .idle, interaction: UserInteraction? = nil) {
         self.state = state
         self.token = token
         self.message = message
@@ -109,6 +137,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
         self.bindingError = bindingError
         self.savingBindings = savingBindings
         self.consoleUnlocked = consoleUnlocked
+        self.pinAuthorization = pinAuthorization
         self.interaction = interaction
     }
 }

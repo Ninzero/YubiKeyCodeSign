@@ -6,14 +6,19 @@ import XCTest
 final class PINPanelTests: XCTestCase {
     @MainActor private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
 
-    @MainActor func testPromptTakesKeyboardFocusAndClearsInputOnSubmit() throws {
-        let app = NSApplication.shared
+    private func makeKeyPair() throws -> (SecKey, Data) {
         let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
         let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
         let publicKey = try XCTUnwrap(SecKeyCopyPublicKey(key))
         let wireKey = try XCTUnwrap(SecKeyCopyExternalRepresentation(publicKey, nil))
+        return (key, wireKey as Data)
+    }
+
+    @MainActor func testPromptTakesKeyboardFocusAndClearsInputOnSubmit() throws {
+        let app = NSApplication.shared
+        let (key, wireKey) = try makeKeyPair()
         var submitted: Data?
-        let request = UserInteraction(purpose: .git, title: "Git 签名授权", detail: "9C · 每次输入 PIN", sealingKey: wireKey as Data)
+        let request = UserInteraction(purpose: .git, title: "Git 签名授权", detail: "9C · 每次输入 PIN", sealingKey: wireKey)
         let controller = try PINPanel(request) {
             submitted = $0
             XCTAssertFalse(app.windows.contains { $0.title == "输入 PIV PIN" && $0.isVisible })
@@ -38,7 +43,52 @@ final class PINPanelTests: XCTestCase {
         let sealed = try XCTUnwrap(decoded.sealedPIN)
         let decrypted = try XCTUnwrap(SecKeyCreateDecryptedData(key, PINEnvelope.algorithm, sealed as CFData, nil))
         XCTAssertEqual(decrypted as Data, Data(sample.utf8))
+        let publicKey = try PINEnvelope.publicKey(wireKey)
         XCTAssertThrowsError(try PINEnvelope.seal("short", to: publicKey))
+    }
+
+    @MainActor func testInputPINBringsBackOnlyTheCurrentSharedPanelAndPreservesItsContents() throws {
+        let app = NSApplication.shared
+        let model = SigningModel()
+        let menu = model.signingMenu.menu
+        let (_, key) = try makeKeyPair()
+        let blob = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: 1, count: 32))
+        let binding = try XCTUnwrap(KeyBinding(slot: .signature, key: blob, pin: .once, touch: .never))
+        let prompt = UserInteraction(purpose: nil, title: "授权本次连接", detail: "Git 与 SSH", sealingKey: key)
+        func emit(_ request: UserInteraction?, unlocked: Bool = true) throws {
+            let status = ServiceStatus("ready", token: "A", message: "已连接", git: .needsPIN, ssh: .needsPIN,
+                                       bindings: KeyBindings(git: binding, login: binding),
+                                       consoleUnlocked: unlocked, pinAuthorization: request == nil ? .idle : .authorizing,
+                                       interaction: request)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        func windows() -> [NSWindow] { app.windows.filter { $0.title == "输入 PIV PIN" && $0.isVisible } }
+        try emit(nil)
+        let action = try XCTUnwrap(menu.item(withTitle: "输入 PIN"))
+        try emit(prompt)
+        let panel = try XCTUnwrap(windows().first)
+        defer { panel.close() }
+        let views = descendants(try XCTUnwrap(panel.contentView))
+        let field = try XCTUnwrap(views.compactMap { $0 as? NSSecureTextField }.first)
+        let sample = String(UUID().uuidString.prefix(6))
+        field.stringValue = sample
+        panel.orderOut(nil)
+        XCTAssertTrue(windows().isEmpty)
+        XCTAssertIdentical(action, menu.item(withTitle: "输入 PIN"))
+        XCTAssertTrue(action.isEnabled)
+        menu.performActionForItem(at: menu.index(of: action))
+        XCTAssertEqual(windows().count, 1)
+        XCTAssertIdentical(windows().first, panel)
+        XCTAssertTrue(panel.isKeyWindow)
+        XCTAssertEqual(field.stringValue, sample)
+        panel.close()
+        menu.performActionForItem(at: menu.index(of: action))
+        XCTAssertTrue(windows().isEmpty)
+        XCTAssertEqual(field.stringValue, "")
+        try emit(nil)
+        XCTAssertTrue(action.isEnabled)
+        try emit(nil, unlocked: false)
+        XCTAssertFalse(action.isEnabled)
     }
 
     @MainActor func testTouchPanelHasNoInputAndOnlyUserDismissalCancels() throws {

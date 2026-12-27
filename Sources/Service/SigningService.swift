@@ -33,13 +33,16 @@ final class SigningService {
     private var scanning = false
     private var savingBindings = false
     private var bindingError: String?
-    private var paused = false
-    private var active: Bool { !paused && identity != nil && identity?.pairing == pair?.device }
+    private var active: Bool { identity != nil && identity?.pairing == pair?.device }
     private var bindings: KeyBindings { pair?.bindings ?? .init() }
     private let prompts = InteractionGate()
     private var once: SealedPIN?
-    private var onceTask: Task<Void, Never>?
+    private var onceTask: (purpose: KeyPurpose, task: Task<Void, Never>)?
     private var offerOnce = true
+    private var pinAuthorization: PINAuthorization {
+        if once != nil { return .authorized }
+        return onceTask == nil ? .idle : .authorizing
+    }
     private var gitServer: SSHAgentServer?
     private var gitSession = PurposeSession(.git)
     private var loginSession = PurposeSession(.login)
@@ -95,7 +98,7 @@ final class SigningService {
                                   login: currentLoginStatus, bindings: bindings, slots: inventory?.slots ?? [],
                                   scanning: scanning, inventoryID: inventory?.id, bindingError: bindingError,
                                   savingBindings: savingBindings, consoleUnlocked: USBMonitor.consoleUnlocked,
-                                  interaction: prompts.current)
+                                  pinAuthorization: pinAuthorization, interaction: prompts.current)
         guard event != lastStatus else { return }
         lastStatus = event
         Self.emit(event)
@@ -104,7 +107,6 @@ final class SigningService {
     private func updateStatus() {
         guard let identity else { return }
         if identity.pairing != pair?.device { status("candidate", notice ?? "待配对") }
-        else if paused { status("paused", "已暂停") }
         else { status("ready", notice ?? "已连接") }
     }
 
@@ -158,9 +160,10 @@ final class SigningService {
         } catch { gitError = error.localizedDescription }
     }
 
-    private func endAuthorization() {
+    func revoke() {
+        identity = nil
         token = UUID().uuidString
-        onceTask?.cancel()
+        onceTask?.task.cancel()
         onceTask = nil
         once = nil
         offerOnce = true
@@ -173,12 +176,6 @@ final class SigningService {
         reset(.git)
         reset(.login)
         if let current = prompts.current { prompts.cancel(id: current.id) }
-    }
-
-    func revoke() {
-        identity = nil
-        paused = false
-        endAuthorization()
         usb.clear()
         nextScan = .now
     }
@@ -283,12 +280,14 @@ final class SigningService {
         switch command.op {
         case .configureLogin:
             guard let settings = command.loginSettings else { return }
+            let enabling = !loginSettings.enabled && settings.enabled
             loginSettings = settings
-            preferenceChanged(.login)
+            preferenceChanged(.login, offerPIN: enabling)
             return
         case .enableGit, .disableGit:
+            let enabling = !gitEnabled && command.op == .enableGit
             gitEnabled = command.op == .enableGit
-            preferenceChanged(.git)
+            preferenceChanged(.git, offerPIN: enabling)
             return
         case .refresh:
             nextScan = .now
@@ -297,9 +296,14 @@ final class SigningService {
         default: break
         }
         guard command.token == token, let identity, usb.present else { return }
-        if command.op == .lock, active {
-            paused = true
-            endAuthorization()
+        if command.op == .revokePIN, active, once != nil {
+            clearOnce()
+            updateStatus()
+            return
+        }
+        if command.op == .pause, active, let purpose = command.purpose,
+           session(for: purpose).status?.pairedKey != nil {
+            reset(purpose, to: .paused)
             updateStatus()
             return
         }
@@ -309,11 +313,8 @@ final class SigningService {
             guard identity.pairing != pair?.device else { return }
             await pairDevice(identity, token: command.token)
         case .resume:
-            guard paused, identity.pairing == pair?.device else { return }
-            paused = false
-            token = UUID().uuidString
-            refresh(.git)
-            refresh(.login)
+            guard active, let purpose = command.purpose, session(for: purpose).status == .paused else { return }
+            refresh(purpose, resuming: true)
         case .scanSlots:
             guard active else { return }
             await scanSlots(identity, token: command.token)
@@ -324,8 +325,7 @@ final class SigningService {
             guard active, let purpose = command.purpose else { return }
             refresh(purpose)
         case .authorize:
-            offerOnce = true
-            promptOnceIfNeeded()
+            promptOnceIfNeeded(requested: true)
         case .providePIN:
             if let id = command.requestID, let sealed = command.sealedPIN { prompts.submit(sealed, id: id) }
         case .cancelInteraction:
@@ -333,7 +333,7 @@ final class SigningService {
         case .setLoginHosts:
             guard let edit = command.loginHostEdit, let key = loginSession.status?.pairedKey else { return }
             await saveLoginHosts(edit, key: key, token: command.token, access: loginSession)
-        case .lock, .refresh, .enableGit, .disableGit, .configureLogin: break
+        case .pause, .revokePIN, .refresh, .enableGit, .disableGit, .configureLogin: break
         }
     }
 
@@ -423,7 +423,7 @@ final class SigningService {
             inventory = SlotInventory(slots: snapshot.slots)
             notice = nil
             for purpose in KeyPurpose.allCases where old[purpose] != proposal[purpose] {
-                preferenceChanged(purpose)
+                preferenceChanged(purpose, offerPIN: true)
             }
         } catch {
             if token == expected { bindingError = Self.display(error) }
@@ -433,17 +433,18 @@ final class SigningService {
     private func session(for purpose: KeyPurpose) -> PurposeSession { purpose == .git ? gitSession : loginSession }
     private func enabled(_ purpose: KeyPurpose) -> Bool { purpose == .git ? gitEnabled : loginSettings.enabled }
 
-    private func preferenceChanged(_ purpose: KeyPurpose) {
+    private func preferenceChanged(_ purpose: KeyPurpose, offerPIN: Bool) {
+        if onceTask?.purpose == purpose { cancelOncePrompt() }
         if !KeyPurpose.allCases.contains(where: { enabled($0) && bindings[$0]?.pin == .once }) {
             clearOnce()
-        } else if enabled(purpose), bindings[purpose]?.pin == .once {
+        } else if offerPIN, enabled(purpose), bindings[purpose]?.pin == .once, session(for: purpose).status != .paused {
             offerOnce = true
         }
         refresh(purpose)
     }
 
-    private func reset(_ purpose: KeyPurpose) {
-        if session(for: purpose).status == .needsPIN && once == nil { cancelOncePrompt() }
+    private func reset(_ purpose: KeyPurpose, to status: SlotStatus? = nil) {
+        if once == nil, onceTask?.purpose == purpose || session(for: purpose).status == .needsPIN { cancelOncePrompt() }
         session(for: purpose).check?.cancel()
         deferredChecks.remove(purpose)
         switch purpose {
@@ -460,12 +461,15 @@ final class SigningService {
             login.stop()
             loginStatus = LoginStatus()
         }
+        session(for: purpose).status = status
         if let current = prompts.current, current.purpose == purpose { prompts.cancel(id: current.id) }
     }
 
-    private func refresh(_ purpose: KeyPurpose) {
-        reset(purpose)
+    private func refresh(_ purpose: KeyPurpose, resuming: Bool = false) {
         defer { updateStatus() }
+        // A recheck or a settings change must not silently resume a paused use.
+        if !resuming, session(for: purpose).status == .paused, enabled(purpose), bindings[purpose] != nil { return }
+        reset(purpose)
         guard active, enabled(purpose), let identity else { return }
         let expected = token, access = session(for: purpose)
         guard let binding = bindings[purpose] else { access.status = .unbound; return }
@@ -505,13 +509,13 @@ final class SigningService {
     }
 
     private func invalidate(_ binding: KeyBinding, reason: String) {
-        for purpose in bindings.purposes(using: binding) where enabled(purpose) {
-            reset(purpose)
-            session(for: purpose).status = .keyError(reason)
+        for purpose in bindings.purposes(using: binding) where enabled(purpose) && session(for: purpose).status != .paused {
+            reset(purpose, to: .keyError(reason))
         }
         if !KeyPurpose.allCases.contains(where: {
             let status = session(for: $0).status
-            return bindings[$0]?.pin == .once && (status?.pairedKey != nil || status == .checking)
+            guard let key = bindings[$0], key.pin == .once else { return false }
+            return status?.pairedKey != nil || status == .checking || (status == .paused && key != binding)
         }) {
             once = nil
         }
@@ -519,8 +523,8 @@ final class SigningService {
     }
 
     private func cancelOncePrompt() {
-        guard let task = onceTask else { return }
-        task.cancel()
+        guard let pending = onceTask else { return }
+        pending.task.cancel()
         onceTask = nil
         offerOnce = true
         if let current = prompts.current, current.purpose == nil { prompts.cancel(id: current.id) }
@@ -530,28 +534,32 @@ final class SigningService {
         cancelOncePrompt()
         once = nil
         offerOnce = false
-        for purpose in KeyPurpose.allCases where bindings[purpose]?.pin == .once && session(for: purpose).status?.pairedKey != nil {
-            reset(purpose)
-            session(for: purpose).status = .needsPIN
+        for purpose in onceUses.running {
+            reset(purpose, to: .needsPIN)
         }
     }
 
-    private var needsPIN: [KeyPurpose] {
-        KeyPurpose.allCases.filter { session(for: $0).status == .needsPIN && bindings[$0]?.pin == .once }
+    private var onceUses: PINOnceUses {
+        PINOnceUses(bindings: bindings, git: gitSession.status, ssh: loginSession.status)
     }
 
-    private func promptOnceIfNeeded() {
-        guard active, USBMonitor.consoleUnlocked, offerOnce, once == nil, onceTask == nil, !needsPIN.isEmpty,
-              let identity else { return }
+    private func promptOnceIfNeeded(requested: Bool = false) {
+        guard active, USBMonitor.consoleUnlocked, requested || offerOnce, once == nil, onceTask == nil,
+              let identity, let purpose = onceUses.verificationTarget(requested: requested),
+              let binding = bindings[purpose] else { return }
+        let access = session(for: purpose)
         offerOnce = false
         let expected = token, generation = consoleGeneration
-        onceTask = Task {
+        func check() throws {
+            try requireAttachment(expected)
+            try requireConsole(generation)
+            guard access === session(for: purpose), bindings[purpose] == binding else { throw CancellationError() }
+        }
+        let task = Task {
             defer { if expected == token && !Task.isCancelled { onceTask = nil; updateStatus() } }
             do {
                 try await prompts.perform(interactive: true) {
-                    try self.requireAttachment(expected)
-                    try self.requireConsole(generation)
-                    guard !self.needsPIN.isEmpty else { throw CancellationError() }
+                    try check()
                     let targets = KeyPurpose.allCases.compactMap { purpose -> String? in
                         guard self.enabled(purpose), let binding = self.bindings[purpose], binding.pin == .once else { return nil }
                         return "\(purpose.title) · \(binding.slot.name) · \(binding.fingerprint)"
@@ -561,29 +569,23 @@ final class SigningService {
                     let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
                     try await self.hardware.acquire(until: deadline)
                     defer { self.hardware.release() }
-                    try self.requireAttachment(expected)
-                    try self.requireConsole(generation)
-                    guard let purpose = self.needsPIN.first, let binding = self.bindings[purpose] else { throw CancellationError() }
-                    let access = self.session(for: purpose)
+                    try check()
                     try await self.withCard(token: expected, serial: identity.pairing.serial, checking: binding, until: deadline) { card in
                         _ = try await card.signingSlot(binding)
                         try await card.checkPINAttempts(minimum: 1)
-                        try self.requireAttachment(expected)
-                        try self.requireConsole(generation)
-                        guard access === self.session(for: purpose) else { throw CancellationError() }
+                        try check()
                         try await credential.verify(on: card)
                     }
-                    try self.requireAttachment(expected)
-                    try self.requireConsole(generation)
-                    guard access === self.session(for: purpose) else { throw CancellationError() }
+                    try check()
                     self.once = credential
                     self.notice = nil
-                    for purpose in self.needsPIN { self.refresh(purpose) }
+                    for purpose in self.onceUses.waiting { self.refresh(purpose) }
                 }
             } catch {
                 if expected == token && !Task.isCancelled && !(error is CancellationError) { notice = Self.display(error) }
             }
         }
+        onceTask = (purpose, task)
     }
 
     private func collectPIN(purpose: KeyPurpose?, title: String, detail: String) async throws -> SealedPIN {

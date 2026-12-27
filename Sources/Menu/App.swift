@@ -120,12 +120,6 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 
     func send(_ operation: Control.Operation, sealedPIN: Data? = nil, purpose: KeyPurpose? = nil,
               loginHostEdit: LoginHostEdit? = nil, bindings: KeyBindings? = nil, requestID: UUID? = nil) {
-        if operation == .lock {
-            cancelOwnerCheck()
-            closeHostEditor()
-            bindingEditor?.close()
-            closePanel()
-        }
         let command = Control(operation, token: token, sealedPIN: sealedPIN,
                               loginSettings: operation == .configureLogin ? sshSettings : nil,
                               purpose: purpose, loginHostEdit: loginHostEdit, bindings: bindings, requestID: requestID)
@@ -178,6 +172,16 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     private func closePanel() {
         pinPanel?.dismissPanel()
         pinPanel = nil
+    }
+
+    func enterPIN() {
+        guard !quitting, status.canEnterPIN else { return }
+        if let request = status.interaction {
+            if pinPanel?.id == request.id { pinPanel?.show() }
+            else { present(request) }
+        } else {
+            send(.authorize)
+        }
     }
 
     private func present(_ request: UserInteraction) {
