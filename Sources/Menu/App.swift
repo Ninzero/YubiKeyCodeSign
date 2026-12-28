@@ -376,12 +376,43 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 }
 
 @main
-struct YubiKeyCodeSignApp: App {
-    @NSApplicationDelegateAdaptor(SigningModel.self) private var model
+@MainActor
+enum YubiKeyCodeSignApp {
+    static func main() {
+        let app = NSApplication.shared
+        let model = SigningModel()
+        app.delegate = model
+        app.mainMenu = makeMainMenu()
+        // NSApplication holds its delegate weakly.
+        withExtendedLifetime(model) { app.run() }
+    }
 
-    var body: some Scene {
-        // Keep SwiftUI's standard edit commands for the host editor.
-        Settings { EmptyView() }
-            .commands { CommandGroup(replacing: .appSettings) {} }
+    // Give the active editor standard shortcuts without registering an empty
+    // SwiftUI Settings scene that the system can open as a window.
+    static func makeMainMenu() -> NSMenu {
+        let menu = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let child = NSMenu(title: title)
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = child
+            return child
+        }
+        let app = submenu("YubiKeyCodeSign")
+        app.addItem(withTitle: "隐藏", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let edit = submenu("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+            .keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let window = submenu("窗口")
+        window.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        return menu
     }
 }

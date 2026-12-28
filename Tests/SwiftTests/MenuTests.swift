@@ -5,6 +5,22 @@ import XCTest
 @testable import Service
 
 final class MenuTests: XCTestCase {
+    @MainActor func testApplicationMenuKeepsEditorShortcutsWithoutASettingsCommand() throws {
+        _ = NSApplication.shared
+        let menu = YubiKeyCodeSignApp.makeMainMenu()
+        let commands = menu.items.compactMap(\.submenu).flatMap(\.items)
+        XCTAssertFalse(commands.contains { $0.keyEquivalent == "," })
+        let shortcuts = ["x": "cut:", "c": "copy:", "v": "paste:", "a": "selectAll:",
+                         "z": "undo:", "w": "performClose:", "q": "terminate:"]
+        for (key, action) in shortcuts {
+            let item = try XCTUnwrap(commands.first { $0.keyEquivalent == key && $0.keyEquivalentModifierMask == .command })
+            XCTAssertEqual(item.action, NSSelectorFromString(action))
+            XCTAssertNil(item.target, "The first responder should handle ⌘\(key).")
+        }
+        let redo = try XCTUnwrap(commands.first { $0.keyEquivalent == "z" && $0.keyEquivalentModifierMask == [.command, .shift] })
+        XCTAssertEqual(redo.action, NSSelectorFromString("redo:"))
+    }
+
     @MainActor func testStatusRowsUseTheRightEdgeAndLeaveRoomForSubmenuArrows() throws {
         _ = NSApplication.shared
         let device = NSMenuItem()
