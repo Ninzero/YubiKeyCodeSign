@@ -49,6 +49,8 @@ RSA 仅接受 SHA-2 签名，拒绝旧式 SHA-1 请求。当前不支持 RSA 102
 
 同一把钥匙上的槽位共用 [PIV PIN](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-puk-mgmt-key.html)。每把密钥有各自的 [PIN 和触摸策略](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html)，两项要求同时生效。保存 SSH 白名单也要用登录密钥签名。
 
+“授权本次连接”窗口会列出使用本次 PIN 缓存的用途和槽位。点按各行的“公钥指纹”可查看和复制完整指纹，并核对算法、PIN 和触摸策略。确认设备序列号和授权范围后，输入 PIV PIN，点击“验证并授权”。
+
 | 策略 | 何时需要操作 |
 | --- | --- |
 | PIN Never | 使用这把密钥时无需输入或验证 PIV PIN。 |

@@ -560,12 +560,10 @@ final class SigningService {
             do {
                 try await prompts.perform(interactive: true) {
                     try check()
-                    let targets = KeyPurpose.allCases.compactMap { purpose -> String? in
-                        guard self.enabled(purpose), let binding = self.bindings[purpose], binding.pin == .once else { return nil }
-                        return "\(purpose.title) · \(binding.slot.name) · \(binding.fingerprint)"
+                    let targets = KeyPurpose.allCases.filter {
+                        self.enabled($0) && self.bindings[$0]?.pin == .once
                     }
-                    let credential = try await self.collectPIN(purpose: nil, title: "授权本次连接",
-                        detail: (["YubiKey \(identity.pairing.serial) · 仅为 PIN Once 密钥临时加密缓存 PIN"] + targets).joined(separator: "\n"))
+                    let credential = try await self.collectPIN(.authorize(targets))
                     let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
                     try await self.hardware.acquire(until: deadline)
                     defer { self.hardware.release() }
@@ -588,9 +586,9 @@ final class SigningService {
         onceTask = (purpose, task)
     }
 
-    private func collectPIN(purpose: KeyPurpose?, title: String, detail: String) async throws -> SealedPIN {
+    private func collectPIN(_ operation: UserInteraction.Operation) async throws -> SealedPIN {
         let vault = try PINVault()
-        let prompt = UserInteraction(purpose: purpose, title: title, detail: detail, sealingKey: vault.publicRepresentation)
+        let prompt = UserInteraction(operation, sealingKey: vault.publicRepresentation)
         return try await SealedPIN(vault: vault, ciphertext: prompts.request(prompt))
     }
 
@@ -611,7 +609,7 @@ final class SigningService {
                 try self.requireAttachment(expected, signing: access)
                 return self.editSession(consoleUnlocked: USBMonitor.consoleUnlocked)
             }, sign: { message in
-                try await self.signOnCard(message, scheme: binding.algorithm.defaultScheme, title: "保存 SSH 白名单",
+                try await self.signOnCard(message, scheme: binding.algorithm.defaultScheme, operation: .saveLoginHosts,
                                           token: expected, access: access, editing: edit.session)
             })
             previousLoginKey = nil
@@ -629,7 +627,7 @@ final class SigningService {
             switch request {
             case .identities: return SSHAgentProtocol.identity(binding.key)
             case .sign(let message, let scheme):
-                return await self.sign(message, scheme: scheme, title: "Git 签名", token: expected, access: access)
+                return await self.sign(message, scheme: scheme, operation: .gitSign, token: expected, access: access)
             }
         }
         do {
@@ -675,7 +673,7 @@ final class SigningService {
         }, sign: { [weak self] request in
             guard let self else { return SSHAgentProtocol.failure }
             let remote = "\(request.username)@\(request.originalHost)"
-            let result = await self.sign(request.message, scheme: request.scheme, title: "SSH 登录 · \(remote)",
+            let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(remote),
                                          token: expected, access: access)
             if access === self.loginSession {
                 let outcome = result == SSHAgentProtocol.failure ? "签名失败" : "已签名"
@@ -691,12 +689,11 @@ final class SigningService {
 
     // PIN input happens before acquiring the reader. An Always credential is
     // scoped to this call, never read from or copied to the Once grant.
-    private func signOnCard(_ message: Data, scheme: String, title: String,
+    private func signOnCard(_ message: Data, scheme: String, operation: UserInteraction.Operation,
                             token expected: String, access: PurposeSession, editing session: UUID? = nil) async throws -> Data {
         try requireAttachment(expected, signing: access, editing: session)
         guard let identity, let binding = bindings[access.purpose],
               access.purpose == .git || loginStatus.ready || session != nil else { throw CancellationError() }
-        let detail = "YubiKey \(identity.pairing.serial) · \(binding.slot.name) · \(binding.algorithm.title)\n\(binding.fingerprint)\n\(binding.policy)"
         let generation = consoleGeneration
         func check() throws {
             try requireAttachment(expected, signing: access, editing: session)
@@ -709,7 +706,7 @@ final class SigningService {
             try check()
             var entered: SealedPIN?
             if binding.pin == .always {
-                entered = try await self.collectPIN(purpose: access.purpose, title: title, detail: detail)
+                entered = try await self.collectPIN(operation)
                 try check()
             }
             let deadline = ContinuousClock.now.advanced(by: CardConnection.acquisitionTimeout)
@@ -732,7 +729,7 @@ final class SigningService {
                 })
                 try check()
                 if binding.touch != .never && USBMonitor.consoleUnlocked {
-                    let prompt = UserInteraction(purpose: access.purpose, title: title, detail: detail)
+                    let prompt = UserInteraction(operation)
                     return try await self.prompts.touching(prompt) {
                         try await slot.sign(message, scheme: scheme)
                     }
@@ -744,9 +741,10 @@ final class SigningService {
         }
     }
 
-    private func sign(_ message: Data, scheme: String, title: String, token expected: String, access: PurposeSession) async -> Data {
+    private func sign(_ message: Data, scheme: String, operation: UserInteraction.Operation,
+                      token expected: String, access: PurposeSession) async -> Data {
         do {
-            let signature = try await signOnCard(message, scheme: scheme, title: title, token: expected, access: access)
+            let signature = try await signOnCard(message, scheme: scheme, operation: operation, token: expected, access: access)
             try requireAttachment(expected, signing: access)
             notice = nil
             updateStatus()

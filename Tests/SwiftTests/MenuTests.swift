@@ -187,8 +187,8 @@ final class MenuTests: XCTestCase {
         let model = SigningModel()
         let git = try binding(.retired10, pin: .once)
         let ssh = try binding(.signature, pin: .always, byte: 0x42)
-        let touch = UserInteraction(purpose: .login, title: "请触摸", detail: "SSH 登录")
-        let status = ServiceStatus("ready", token: "A", message: "已连接", git: .needsPIN,
+        let touch = UserInteraction(.sshLogin("test@example.org"))
+        let status = ServiceStatus("ready", token: "A", message: "已连接", serial: 12347446, git: .needsPIN,
                                    ssh: .paired(ssh.key), bindings: KeyBindings(git: git, login: ssh), interaction: touch)
         XCTAssertEqual(status.gitSummary(enabled: true), "待输入 PIN")
         XCTAssertEqual(status.sshSummary(enabled: true), "等待触摸")

@@ -71,7 +71,7 @@ final class RecoveryTests: XCTestCase {
 
     func testOnlyAnExactLivePromptAcceptsOneReply() async throws {
         let gate = InteractionGate()
-        let p = UserInteraction(purpose: .git, title: "签名", detail: "9A", sealingKey: Data([1]))
+        let p = UserInteraction(.gitSign, sealingKey: Data([1]))
         let waiting = Task { try await gate.request(p) }
         while gate.current == nil { await Task.yield() }
         gate.submit(Data([3]), id: UUID())
@@ -89,7 +89,7 @@ final class RecoveryTests: XCTestCase {
     func testRevokedExpiredAndDisconnectedRequestsDiscardReplies() async {
         let gate = InteractionGate()
         for mode in 0..<3 {
-            let p = UserInteraction(purpose: nil, title: "PIN", detail: "", sealingKey: Data([1]))
+            let p = UserInteraction(.authorize([.git]), sealingKey: Data([1]))
             let request = Task {
                 try await gate.request(p, until: mode == 2 ? .now : .now.advanced(by: .seconds(5)))
             }
@@ -106,7 +106,7 @@ final class RecoveryTests: XCTestCase {
 
     func testLateReplyCannotBeatDelayedTimeout() async {
         let gate = InteractionGate()
-        let prompt = UserInteraction(purpose: .git, title: "PIN", detail: "", sealingKey: Data([1]))
+        let prompt = UserInteraction(.gitSign, sealingKey: Data([1]))
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(15))
         var submitted = false
         gate.changed = {
@@ -127,7 +127,7 @@ final class RecoveryTests: XCTestCase {
 
     func testDisconnectDismissesTouchBeforeCardReturns() async {
         let gate = InteractionGate()
-        let touch = UserInteraction(purpose: .git, title: "签名", detail: "9C")
+        let touch = UserInteraction(.gitSign)
         let (started, start) = AsyncStream<Void>.makeStream()
         let (pending, complete) = AsyncStream<Void>.makeStream()
         let request = Task {
@@ -151,7 +151,7 @@ final class RecoveryTests: XCTestCase {
 
     func testCancelledTouchDiscardsLateCardResponse() async {
         let gate = InteractionGate()
-        let touch = UserInteraction(purpose: .login, title: "登录", detail: "9C")
+        let touch = UserInteraction(.sshLogin("test@example.org"))
         do {
             _ = try await gate.touching(touch) {
                 gate.cancel(id: touch.id)
@@ -164,7 +164,7 @@ final class RecoveryTests: XCTestCase {
 
     func testNonInteractiveUseDoesNotWaitForAPIN() async throws {
         let gate = InteractionGate()
-        let p = UserInteraction(purpose: .git, title: "PIN", detail: "9A", sealingKey: Data([1]))
+        let p = UserInteraction(.gitSign, sealingKey: Data([1]))
         let first = Task { try await gate.perform(interactive: true) { try await gate.request(p) } }
         while gate.current == nil { await Task.yield() }
         var secondEntered = false

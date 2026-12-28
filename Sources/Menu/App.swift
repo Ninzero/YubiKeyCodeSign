@@ -115,7 +115,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if state == "error" { errorOutput = event.message }
         guard !quitting, state == "ready", status.consoleUnlocked else { return }
         if didPair { editBindings(usingCurrentScan: true) }
-        if let interaction = event.interaction, pinPanel == nil { present(interaction) }
+        if pinPanel == nil { presentInteraction() }
     }
 
     func send(_ operation: Control.Operation, sealedPIN: Data? = nil, purpose: KeyPurpose? = nil,
@@ -178,18 +178,19 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         guard !quitting, status.canEnterPIN else { return }
         if let request = status.interaction {
             if pinPanel?.id == request.id { pinPanel?.show() }
-            else { present(request) }
+            else { presentInteraction() }
         } else {
             send(.authorize)
         }
     }
 
-    private func present(_ request: UserInteraction) {
+    private func presentInteraction() {
+        guard let request = status.interaction else { return }
         let expected = token
         do {
             // Retain a closed panel until the service acknowledges its ID. A status
             // change for the other purpose must never reopen a submitted prompt.
-            pinPanel = try PINPanel(request) { [weak self] ciphertext in
+            pinPanel = try PINPanel(status) { [weak self] ciphertext in
                 guard let self, self.token == expected, self.status.interaction?.id == request.id else { return }
                 self.send(ciphertext == nil ? .cancelInteraction : .providePIN,
                           sealedPIN: ciphertext, requestID: request.id)

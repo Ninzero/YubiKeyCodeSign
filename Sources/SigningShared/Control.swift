@@ -45,19 +45,37 @@ package struct PINOnceUses {
 }
 
 package struct UserInteraction: Codable, Equatable, Sendable {
+    /// The same status frame carries the device serial and the bindings for these purposes.
+    package enum Operation: Codable, Equatable, Sendable {
+        case authorize([KeyPurpose])
+        case gitSign
+        case sshLogin(String)
+        case saveLoginHosts
+    }
+
     package let id: UUID
-    package let purpose: KeyPurpose?
-    package let title: String
-    package let detail: String
+    package let operation: Operation
     /// An ephemeral sealing key is present only for a PIN prompt.
     package let sealingKey: Data?
 
-    package init(id: UUID = UUID(), purpose: KeyPurpose?, title: String, detail: String, sealingKey: Data? = nil) {
-        self.id = id
-        self.purpose = purpose
-        self.title = title
-        self.detail = detail
+    package init(_ operation: Operation, sealingKey: Data? = nil) {
+        id = UUID()
+        self.operation = operation
         self.sealingKey = sealingKey
+    }
+
+    package var targets: [KeyPurpose] {
+        switch operation {
+        case .authorize(let purposes): purposes
+        case .gitSign: [.git]
+        case .sshLogin, .saveLoginHosts: [.login]
+        }
+    }
+
+    /// A connection grant is shared even if only one purpose is currently enabled.
+    package var purpose: KeyPurpose? {
+        if case .authorize = operation { return nil }
+        return targets.first
     }
 }
 

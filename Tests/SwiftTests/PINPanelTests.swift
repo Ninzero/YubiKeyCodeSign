@@ -6,6 +6,11 @@ import XCTest
 final class PINPanelTests: XCTestCase {
     @MainActor private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
 
+    private func binding(_ slot: PIVSlot, pin: PINPolicy = .once, touch: TouchPolicy = .never) throws -> KeyBinding {
+        let key = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: slot.rawValue, count: 32))
+        return try XCTUnwrap(KeyBinding(slot: slot, key: key, pin: pin, touch: touch))
+    }
+
     private func makeKeyPair() throws -> (SecKey, Data) {
         let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
         let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
@@ -14,12 +19,85 @@ final class PINPanelTests: XCTestCase {
         return (key, wireKey as Data)
     }
 
+    @MainActor func testConnectionShowsScopeAndExpandsEachFingerprintWithoutLosingInput() throws {
+        let app = NSApplication.shared
+        let git = try binding(.cardAuth), login = try binding(.authentication)
+        let request = UserInteraction(.authorize([.git, .login]), sealingKey: try makeKeyPair().1)
+        let status = ServiceStatus("ready", message: "", serial: 12347446,
+                                   bindings: KeyBindings(git: git, login: login), interaction: request)
+        let controller = try PINPanel(status) { _ in XCTFail("Inspecting a key must not answer the prompt") }
+        defer { controller.dismissPanel() }
+        controller.show()
+        let panel = try XCTUnwrap(app.windows.first { $0.title == "授权本次连接" && $0.isVisible })
+        let content = try XCTUnwrap(panel.contentView)
+        func labels() -> [NSTextField] {
+            content.layoutSubtreeIfNeeded()
+            return descendants(content).compactMap { $0 as? NSTextField }.filter { !$0.isHiddenOrHasHiddenAncestor }
+        }
+        let visible = labels().map(\.stringValue)
+        for value in ["YubiKey 12347446", "Git 签名", "槽位 9E", "SSH 登录", "槽位 9A", "PIV PIN", "6–8 字节"] {
+            XCTAssertTrue(visible.contains(value), value)
+        }
+        XCTAssertFalse(visible.contains { $0.hasPrefix("SHA256:") })
+        let buttons = descendants(content).compactMap { $0 as? NSButton }
+        XCTAssertEqual(buttons.first { $0.title == "验证并授权" }?.keyEquivalent, "\r")
+        XCTAssertEqual(buttons.first { $0.title == "取消" }?.keyEquivalent, "\u{1b}")
+        let first = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Git 签名 槽位 9E 公钥指纹" })
+        let second = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "SSH 登录 槽位 9A 公钥指纹" })
+        let field = try XCTUnwrap(labels().compactMap { $0 as? NSSecureTextField }.first)
+        let sample = String(UUID().uuidString.prefix(6))
+        field.stringValue = sample
+        let initial = panel.frame
+        first.performClick(nil)
+        let fingerprint = try XCTUnwrap(labels().first { $0.stringValue == git.fingerprint })
+        XCTAssertTrue(fingerprint.isSelectable)
+        XCTAssertFalse(fingerprint.isEditable)
+        XCTAssertFalse(labels().contains { $0.stringValue == login.fingerprint })
+        XCTAssertGreaterThan(panel.frame.height, initial.height)
+        let oneKeyHeight = panel.frame.height
+        second.performClick(nil)
+        XCTAssertGreaterThan(panel.frame.height, oneKeyHeight)
+        XCTAssertEqual(panel.frame.width, initial.width)
+        XCTAssertEqual(panel.frame.maxY, initial.maxY)
+        XCTAssertTrue(labels().contains { $0.stringValue == login.fingerprint })
+        XCTAssertIdentical(panel.firstResponder, try XCTUnwrap(field.currentEditor()))
+        fingerprint.selectText(nil)
+        XCTAssertEqual(fingerprint.currentEditor()?.string, git.fingerprint)
+        first.performClick(nil)
+        XCTAssertFalse(labels().contains { $0.stringValue == git.fingerprint })
+        XCTAssertTrue(labels().contains { $0.stringValue == login.fingerprint })
+        XCTAssertIdentical(panel.firstResponder, try XCTUnwrap(field.currentEditor()))
+        second.performClick(nil)
+        XCTAssertEqual(panel.frame, initial)
+        XCTAssertEqual(field.stringValue, sample)
+        XCTAssertIdentical(panel.firstResponder, try XCTUnwrap(field.currentEditor()))
+    }
+
+    @MainActor func testSinglePurposeGrantUsesOnlyTheRequestedBinding() throws {
+        let app = NSApplication.shared
+        let request = UserInteraction(.authorize([.login]), sealingKey: try makeKeyPair().1)
+        let bindings = KeyBindings(git: try binding(.signature, pin: .always), login: try binding(.authentication))
+        let status = ServiceStatus("ready", message: "", serial: 12347446, bindings: bindings, interaction: request)
+        let controller = try PINPanel(status) { _ in }
+        defer { controller.dismissPanel() }
+        controller.show()
+        let panel = try XCTUnwrap(app.windows.first { $0.title == "授权本次连接" && $0.isVisible })
+        let views = descendants(try XCTUnwrap(panel.contentView))
+        let titles = views.compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(titles.contains("SSH 登录"))
+        XCTAssertFalse(titles.contains("Git 签名"))
+        XCTAssertThrowsError(try PINPanel(ServiceStatus("ready", message: "", serial: 12347446,
+                                                       interaction: request)) { _ in })
+    }
+
     @MainActor func testPromptTakesKeyboardFocusAndClearsInputOnSubmit() throws {
         let app = NSApplication.shared
         let (key, wireKey) = try makeKeyPair()
         var submitted: Data?
-        let request = UserInteraction(purpose: .git, title: "Git 签名授权", detail: "9C · 每次输入 PIN", sealingKey: wireKey)
-        let controller = try PINPanel(request) {
+        let request = UserInteraction(.gitSign, sealingKey: wireKey)
+        let status = ServiceStatus("ready", message: "", serial: 12347446,
+                                   bindings: KeyBindings(git: try binding(.signature, pin: .always)), interaction: request)
+        let controller = try PINPanel(status) {
             submitted = $0
             XCTAssertFalse(app.windows.contains { $0.title == "输入 PIV PIN" && $0.isVisible })
         }
@@ -52,17 +130,16 @@ final class PINPanelTests: XCTestCase {
         let model = SigningModel()
         let menu = model.signingMenu.menu
         let (_, key) = try makeKeyPair()
-        let blob = SSHWire.field(Data("ssh-ed25519".utf8)) + SSHWire.field(Data(repeating: 1, count: 32))
-        let binding = try XCTUnwrap(KeyBinding(slot: .signature, key: blob, pin: .once, touch: .never))
-        let prompt = UserInteraction(purpose: nil, title: "授权本次连接", detail: "Git 与 SSH", sealingKey: key)
+        let binding = try binding(.signature)
+        let prompt = UserInteraction(.authorize([.git, .login]), sealingKey: key)
         func emit(_ request: UserInteraction?, unlocked: Bool = true) throws {
-            let status = ServiceStatus("ready", token: "A", message: "已连接", git: .needsPIN, ssh: .needsPIN,
+            let status = ServiceStatus("ready", token: "A", message: "已连接", serial: 12347446, git: .needsPIN, ssh: .needsPIN,
                                        bindings: KeyBindings(git: binding, login: binding),
                                        consoleUnlocked: unlocked, pinAuthorization: request == nil ? .idle : .authorizing,
                                        interaction: request)
             model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
         }
-        func windows() -> [NSWindow] { app.windows.filter { $0.title == "输入 PIV PIN" && $0.isVisible } }
+        func windows() -> [NSWindow] { app.windows.filter { $0.title == "授权本次连接" && $0.isVisible } }
         try emit(nil)
         let action = try XCTUnwrap(menu.item(withTitle: "输入 PIN"))
         try emit(prompt)
@@ -95,8 +172,12 @@ final class PINPanelTests: XCTestCase {
         let app = NSApplication.shared
         for action in ["button", "close", "superseded"] {
             var cancellations = 0
-            let request = UserInteraction(purpose: .login, title: "触摸钥匙 \(action)", detail: "SSH 登录")
-            let controller = try PINPanel(request) { result in
+            let remote = "\(action)@" + String(repeating: "long-host-name.", count: 6) + "example.org"
+            let request = UserInteraction(.sshLogin(remote))
+            let status = ServiceStatus("ready", message: "", serial: 12347446,
+                                       bindings: KeyBindings(login: try binding(.authentication, touch: .always)),
+                                       interaction: request)
+            let controller = try PINPanel(status) { result in
                 XCTAssertNil(result)
                 cancellations += 1
             }
@@ -104,7 +185,9 @@ final class PINPanelTests: XCTestCase {
             let panel = try XCTUnwrap(app.windows.first { $0.title == "请触摸 YubiKey" && $0.isVisible })
             let views = descendants(try XCTUnwrap(panel.contentView))
             XCTAssertTrue(views.compactMap { $0 as? NSSecureTextField }.isEmpty)
-            XCTAssertTrue(views.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains(request.title) })
+            let destination = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first { $0.stringValue == remote })
+            XCTAssertFalse(destination.isHiddenOrHasHiddenAncestor)
+            XCTAssertGreaterThan(destination.frame.height, 2 * (destination.font?.pointSize ?? 13))
             XCTAssertTrue(panel.isVisible)
             switch action {
             case "button":
@@ -123,11 +206,13 @@ final class PINPanelTests: XCTestCase {
         let app = NSApplication.shared
         let model = SigningModel()
         func emit(_ request: UserInteraction, unlocked: Bool = true) throws {
-            let status = ServiceStatus("ready", token: "A", message: "已连接", consoleUnlocked: unlocked, interaction: request)
+            let status = ServiceStatus("ready", token: "A", message: "已连接", serial: 12347446,
+                                       bindings: KeyBindings(login: try binding(.authentication, touch: .always)),
+                                       consoleUnlocked: unlocked, interaction: request)
             model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
         }
-        let first = UserInteraction(purpose: .login, title: "待触摸 · 1", detail: "A")
-        let second = UserInteraction(purpose: .login, title: "待触摸 · 2", detail: "B")
+        let first = UserInteraction(.sshLogin("one@example.org"))
+        let second = UserInteraction(.sshLogin("two@example.org"))
         try emit(first)
         try XCTUnwrap(app.windows.first { $0.title == "请触摸 YubiKey" && $0.isVisible }).close()
         try emit(first)
