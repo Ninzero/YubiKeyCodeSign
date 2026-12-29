@@ -128,7 +128,6 @@ final class PINPanelTests: XCTestCase {
     @MainActor func testInputPINBringsBackOnlyTheCurrentSharedPanelAndPreservesItsContents() throws {
         let app = NSApplication.shared
         let model = SigningModel()
-        let menu = model.signingMenu.menu
         let (_, key) = try makeKeyPair()
         let binding = try binding(.signature)
         let prompt = UserInteraction(.authorize([.git, .login]), sealingKey: key)
@@ -141,7 +140,8 @@ final class PINPanelTests: XCTestCase {
         }
         func windows() -> [NSWindow] { app.windows.filter { $0.title == "授权本次连接" && $0.isVisible } }
         try emit(nil)
-        let action = try XCTUnwrap(menu.item(withTitle: "输入 PIN"))
+        let action = try XCTUnwrap(model.status.deviceAction)
+        XCTAssertEqual(action, .enterPIN)
         try emit(prompt)
         let panel = try XCTUnwrap(windows().first)
         defer { panel.close() }
@@ -151,21 +151,21 @@ final class PINPanelTests: XCTestCase {
         field.stringValue = sample
         panel.orderOut(nil)
         XCTAssertTrue(windows().isEmpty)
-        XCTAssertIdentical(action, menu.item(withTitle: "输入 PIN"))
-        XCTAssertTrue(action.isEnabled)
-        menu.performActionForItem(at: menu.index(of: action))
+        XCTAssertEqual(action, model.status.deviceAction)
+        XCTAssertTrue(model.status.canPerformDeviceAction)
+        model.performDeviceAction(action, token: "A")
         XCTAssertEqual(windows().count, 1)
         XCTAssertIdentical(windows().first, panel)
         XCTAssertTrue(panel.isKeyWindow)
         XCTAssertEqual(field.stringValue, sample)
         panel.close()
-        menu.performActionForItem(at: menu.index(of: action))
+        model.performDeviceAction(action, token: "A")
         XCTAssertTrue(windows().isEmpty)
         XCTAssertEqual(field.stringValue, "")
         try emit(nil)
-        XCTAssertTrue(action.isEnabled)
+        XCTAssertTrue(model.status.canPerformDeviceAction)
         try emit(nil, unlocked: false)
-        XCTAssertFalse(action.isEnabled)
+        XCTAssertFalse(model.status.canPerformDeviceAction)
     }
 
     @MainActor func testTouchPanelHasNoInputAndOnlyUserDismissalCancels() throws {

@@ -21,86 +21,164 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(redo.action, NSSelectorFromString("redo:"))
     }
 
-    @MainActor func testStatusRowsUseTheRightEdgeAndLeaveRoomForSubmenuArrows() throws {
-        _ = NSApplication.shared
-        let device = NSMenuItem()
-        device.setStatus("YubiKey …7446", "已解锁", symbol: "key", attention: false)
-        let ssh = NSMenuItem()
-        ssh.submenu = NSMenu()
-        ssh.setStatus("SSH 登录", "就绪 · 16 台主机", symbol: "terminal", attention: false)
-        let header = try XCTUnwrap(device.view)
-        let row = try XCTUnwrap(ssh.view)
-        XCTAssertEqual(header.frame.width, 297)
-        XCTAssertEqual(row.frame.width, header.frame.width)
-        XCTAssertNil(row.hitTest(NSPoint(x: 30, y: 10)))
-        for width: CGFloat in [297, 390] {
-            for view in [header, row] {
-                view.setFrameSize(NSSize(width: width, height: view.frame.height))
-                view.layoutSubtreeIfNeeded()
-            }
-            let state = try XCTUnwrap(header.subviews.compactMap { $0 as? NSTextField }.last)
-            let fields = row.subviews.compactMap { $0 as? NSTextField }
-            let title = try XCTUnwrap(fields.first)
-            let detail = try XCTUnwrap(fields.last)
-            let arrow = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.last)
-            XCTAssertEqual(detail.alignment, .right)
-            XCTAssertEqual(state.alignment, .right)
-            XCTAssertGreaterThan(detail.frame.minX, title.frame.maxX)
-            XCTAssertLessThan(width - state.frame.maxX, 20)
-            XCTAssertGreaterThan(state.frame.maxX, detail.frame.maxX)
-            XCTAssertTrue((4...12).contains(arrow.frame.minX - detail.frame.maxX))
-        }
-        let message = String(repeating: "读卡器暂不可用，请稍后重试。", count: 4)
-        device.setStatus("YubiKey …7446", message, symbol: "exclamationmark.triangle", attention: true)
-        let warning = try XCTUnwrap(device.view)
-        XCTAssertLessThanOrEqual(warning.frame.width, 440)
-        XCTAssertGreaterThan(warning.frame.height, header.frame.height)
-        XCTAssertEqual(device.accessibilityLabel(), "YubiKey …7446 \(message)")
+    func testHomeActionTracksDeviceAndAuthorization() {
+        XCTAssertNil(ServiceStatus("absent", message: "").deviceAction)
+        XCTAssertEqual(ServiceStatus("candidate", message: "").deviceAction, .pair)
+        XCTAssertFalse(ServiceStatus("candidate", message: "").canPerformDeviceAction)
+        XCTAssertTrue(ServiceStatus("candidate", message: "", certificate: "test").canPerformDeviceAction)
+        XCTAssertEqual(ServiceStatus("unavailable", message: "").deviceAction, .retry)
+        XCTAssertEqual(ServiceStatus("error", message: "").deviceAction, .restart)
+        XCTAssertNil(ServiceStatus("ready", message: "").deviceAction)
+        let locked = ServiceStatus("ready", message: "", consoleUnlocked: false, pinAuthorization: .authorized)
+        XCTAssertEqual(locked.deviceAction, .revoke)
+        XCTAssertFalse(locked.canPerformDeviceAction)
     }
 
-    @MainActor func testNativeMenuTracksDeviceStateAndRetainsSubmenusAndQuitShortcut() throws {
-        let app = NSApplication.shared
+    @MainActor private func withMenu(_ run: (SigningModel, NSView, MenuPageController) throws -> Void) throws {
+        _ = NSApplication.shared
         let model = SigningModel()
-        let controller = model.signingMenu
-        let menu = controller.menu
-        let git = try XCTUnwrap(menu.item(withTitle: "Git 签名"))
-        let ssh = try XCTUnwrap(menu.item(withTitle: "SSH 登录"))
-        let ready = ServiceStatus("ready", message: "已连接", serial: 12347446, git: .needsPIN,
-                                  bindings: KeyBindings(git: try binding(.signature, pin: .once)))
-        model.update(String(decoding: try JSONEncoder().encode(ready), as: UTF8.self))
-        XCTAssertNotNil(menu.item(withTitle: "YubiKey …7446")?.view)
-        XCTAssertEqual(menu.item(withTitle: "输入 PIN")?.isHidden, false)
-        XCTAssertEqual(menu.item(withTitle: "管理密钥绑定…")?.isEnabled, true)
-        for parent in [git, ssh] {
-            XCTAssertTrue(parent.view is StatusMenuRow)
-            let submenu = try XCTUnwrap(parent.submenu)
-            controller.menuNeedsUpdate(submenu)
-            XCTAssertEqual(submenu.items.first?.title, "接管 \(parent.title)")
+        let anchor = NSWindow(contentRect: NSRect(x: 120, y: 562, width: 50, height: 24),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let button = try XCTUnwrap(anchor.contentView)
+        anchor.orderFront(nil)
+        defer {
+            model.menuPanel.closeAll()
+            anchor.orderOut(nil)
         }
-        let quit = try XCTUnwrap(menu.item(withTitle: "退出"))
-        XCTAssertEqual(quit.keyEquivalent, "q")
-        XCTAssertEqual(quit.keyEquivalentModifierMask, .command)
-        XCTAssertIdentical(quit.target as? NSApplication, app)
-        XCTAssertEqual(quit.action, #selector(NSApplication.terminate(_:)))
-        // A view attached to a window is in a tracking session. Removing the
-        // PIN action while tracking would shift the system highlight by one row.
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 297, height: 24),
-                              styleMask: .borderless, backing: .buffered, defer: true)
-        let header = try XCTUnwrap(menu.items.first?.view)
-        window.contentView?.addSubview(header)
-        let absent = ServiceStatus("absent", message: "等待插入")
-        model.update(String(decoding: try JSONEncoder().encode(absent), as: UTF8.self))
-        XCTAssertIdentical(menu.items.first?.view, header)
-        XCTAssertEqual(menu.item(withTitle: "输入 PIN")?.isEnabled, false)
-        XCTAssertEqual(menu.item(withTitle: "输入 PIN")?.isHidden, false)
-        XCTAssertEqual(menu.item(withTitle: "管理密钥绑定…")?.isEnabled, false)
-        header.removeFromSuperview()
-        controller.menuNeedsUpdate(menu)
-        XCTAssertEqual(menu.items.first?.accessibilityLabel(), "YubiKey 等待插入")
-        XCTAssertEqual(menu.items.filter { $0.view != nil }.count, 3)
-        XCTAssertTrue(menu.items.filter { !$0.isHidden }.allSatisfy { $0.title != "输入 PIN" })
-        XCTAssertIdentical(menu.item(withTitle: "Git 签名"), git)
-        XCTAssertIdentical(menu.item(withTitle: "SSH 登录"), ssh)
+        model.menuPanel.toggle(for: model, relativeTo: button)
+        let popover = try XCTUnwrap(model.menuPanel.popover)
+        popover.animates = false
+        let controller = try XCTUnwrap(popover.contentViewController as? MenuPageController)
+        XCTAssertTrue(popover.isShown)
+        XCTAssertEqual(popover.behavior, .transient)
+        XCTAssertEqual(controller.path, [.home])
+        try run(model, button, controller)
+    }
+
+    @MainActor func testMenuUsesOnePopoverAcrossPagesAndResetsAfterDismissal() throws {
+        try withMenu { model, button, controller in
+            let menu = model.menuPanel
+            let popover = try XCTUnwrap(menu.popover)
+            let initial = try XCTUnwrap(controller.view.window)
+            controller.detach()
+            XCTAssertTrue(menu.windows.isEmpty)
+            for page in [MenuPage.ssh, .sshKey, .hosts] { controller.push(page) }
+            XCTAssertEqual(controller.path, [.home, .ssh, .sshKey, .hosts])
+            controller.back()
+            XCTAssertEqual(controller.page, .sshKey)
+            controller.back()
+            controller.back()
+            controller.push(.settings)
+            controller.detach()
+            XCTAssertTrue(menu.windows.isEmpty)
+            controller.back()
+            controller.push(.git)
+            controller.push(.gitKey)
+            XCTAssertEqual(controller.path, [.home, .git, .gitKey])
+            XCTAssertIdentical(menu.popover, popover)
+            XCTAssertIdentical(controller.view.window, initial)
+            popover.performClose(nil)
+            XCTAssertNil(menu.popover)
+            menu.toggle(for: model, relativeTo: button)
+            let reopened = try XCTUnwrap(menu.popover)
+            reopened.animates = false
+            XCTAssertEqual((reopened.contentViewController as? MenuPageController)?.path, [.home])
+            menu.toggle(for: model, relativeTo: button)
+            XCTAssertNil(menu.popover)
+        }
+    }
+
+    @MainActor func testDetachedSectionsPreserveIndependentPathsAndReuseWindows() throws {
+        try withMenu { model, button, controller in
+            let menu = model.menuPanel
+            @MainActor func reopen() throws -> MenuPageController {
+                menu.toggle(for: model, relativeTo: button)
+                let popover = try XCTUnwrap(menu.popover)
+                popover.animates = false
+                let root = try XCTUnwrap(popover.contentViewController as? MenuPageController)
+                XCTAssertEqual(root.page, .home)
+                return root
+            }
+            controller.push(.ssh)
+            controller.push(.sshKey)
+            controller.push(.hosts)
+            controller.detach()
+            XCTAssertNil(menu.popover)
+            let window = try XCTUnwrap(menu.windows[.ssh])
+            let ssh = try XCTUnwrap(window.contentViewController as? MenuPageController)
+            XCTAssertTrue(window.isVisible)
+            XCTAssertFalse(window.hidesOnDeactivate)
+            XCTAssertEqual(ssh.path, [.ssh, .sshKey, .hosts])
+            let git = try reopen()
+            git.push(.git)
+            git.detach()
+            XCTAssertEqual(menu.windows.count, 2)
+            XCTAssertEqual(ssh.page, .hosts)
+            try reopen().push(.ssh)
+            XCTAssertIdentical(menu.windows[.ssh], window)
+            XCTAssertNil(menu.popover)
+            ssh.back()
+            XCTAssertEqual(ssh.page, .sshKey)
+            ssh.back()
+            XCTAssertEqual(ssh.page, .ssh)
+            ssh.back()
+            XCTAssertNil(menu.windows[.ssh])
+            XCTAssertNotNil(menu.windows[.git])
+            let locked = ServiceStatus("ready", message: "", consoleUnlocked: false)
+            model.update(String(decoding: try JSONEncoder().encode(locked), as: UTF8.self))
+            XCTAssertTrue(menu.windows.isEmpty)
+        }
+    }
+
+    @MainActor func testWindowFallbackClosesOnLockDeviceChangeAndLossOfService() throws {
+        _ = NSApplication.shared
+        let model = SigningModel()
+        let panel = model.menuPanel
+        defer { panel.closeAll() }
+        let missingAnchor = NSView()
+        func update(_ token: String, unlocked: Bool = true, state: String = "ready") throws {
+            let status = ServiceStatus(state, token: token, message: "", consoleUnlocked: unlocked)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        try update("A")
+        panel.toggle(for: model, relativeTo: missingAnchor)
+        let window = try XCTUnwrap(panel.windows[.home])
+        (window.contentViewController as? MenuPageController)?.push(.ssh)
+        try update("A")
+        XCTAssertIdentical(panel.windows[.home], window)
+        try update("A", unlocked: false)
+        XCTAssertNil(panel.windows[.home])
+        XCTAssertFalse(window.isVisible)
+        panel.toggle(for: model, relativeTo: missingAnchor)
+        XCTAssertNil(panel.windows[.home])
+        try update("A")
+        panel.toggle(for: model, relativeTo: missingAnchor)
+        XCTAssertEqual((panel.windows[.home]?.contentViewController as? MenuPageController)?.page, .home)
+        XCTAssertNotNil(panel.windows[.home])
+        try update("B")
+        XCTAssertNil(panel.windows[.home])
+        panel.toggle(for: model, relativeTo: missingAnchor)
+        XCTAssertNotNil(panel.windows[.home])
+        try update("B", state: "error")
+        XCTAssertNil(panel.windows[.home])
+    }
+
+    func testSSHPanelPreservesHostWarningsAndKeyErrors() {
+        var login = LoginStatus()
+        func notice(_ slot: SlotStatus = .paired(Data([1]))) -> String? {
+            ServiceStatus("ready", message: "", ssh: slot, login: login).sshNotice
+        }
+        XCTAssertTrue(notice()?.contains("添加") == true)
+        login.phase = .confirmHosts
+        XCTAssertTrue(notice()?.contains("重新保存") == true)
+        login.phase = .failed("无法验证白名单")
+        XCTAssertEqual(notice(), "无法验证白名单")
+        login.phase = .ready(hostCount: 2)
+        XCTAssertNil(notice())
+        login.needsConfigUpdate = true
+        XCTAssertTrue(notice()?.contains("服务器指纹") == true)
+        XCTAssertEqual(notice(.failed("无法读取 9A")), "无法读取 9A")
+        XCTAssertEqual(notice(.keyError("密钥不匹配")), "密钥不匹配")
     }
 
     func testSharedAuthorizationAndIndependentPreferences() {
@@ -209,71 +287,63 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(status.gitSummary(enabled: true), "待输入 PIN")
         XCTAssertEqual(status.sshSummary(enabled: true), "等待触摸")
         model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
-        let gitOptions = model.signingMenu.slotOptions(.git)
-        XCTAssertTrue(gitOptions.contains { $0.title.contains("8B · Ed25519") })
-        XCTAssertTrue(gitOptions.contains { $0.title == "PIN Once · Touch Never" })
-        XCTAssertFalse(gitOptions.contains { $0.title.contains("输入 PIV PIN") })
-        XCTAssertEqual(model.signingMenu.menu.item(withTitle: "输入 PIN")?.isEnabled, false)
-        let sshOptions = model.signingMenu.slotOptions(.login)
-        XCTAssertTrue(sshOptions.contains { $0.title.contains("9C · Ed25519") })
-        XCTAssertFalse(sshOptions.contains { $0.title == "输入 PIV PIN…" })
-        XCTAssertFalse(model.signingMenu.pauseCommand(.git, enabled: true).isEnabled)
-        XCTAssertTrue(model.signingMenu.pauseCommand(.login, enabled: true).isEnabled)
+        XCTAssertEqual(model.status.bindings.git?.slot.name, "8B")
+        XCTAssertEqual(model.status.bindings.git?.policy, "PIN Once · Touch Never")
+        XCTAssertEqual(model.status.deviceAction, .enterPIN)
+        XCTAssertFalse(model.status.canPerformDeviceAction)
+        XCTAssertEqual(model.status.bindings.login, ssh)
+        XCTAssertNil(model.status.sshNotice)
+        XCTAssertNil(model.status.pauseOperation(for: .git, enabled: true))
+        XCTAssertEqual(model.status.pauseOperation(for: .login, enabled: true), .pause)
         let paused = ServiceStatus("ready", token: "A", message: "已连接", git: .needsPIN, ssh: .paused,
                                    bindings: status.bindings)
         model.update(String(decoding: try JSONEncoder().encode(paused), as: UTF8.self))
-        XCTAssertEqual(model.signingMenu.menu.item(withTitle: "输入 PIN")?.isEnabled, true)
+        XCTAssertTrue(model.status.canEnterPIN)
         XCTAssertFalse(NSApp.windows.contains { $0.title == "请触摸 YubiKey" && $0.isVisible })
     }
 
-    @MainActor func testAuthorizationActionFollowsTheGrantWhilePausesStayInTheirSubmenus() throws {
+    @MainActor func testAuthorizationActionFollowsTheGrantWhilePausesStayIndependent() throws {
         _ = NSApplication.shared
         let model = SigningModel()
-        let controller = model.signingMenu
-        let menu = controller.menu
         let key = try binding(.signature, pin: .once)
         let bindings = KeyBindings(git: key, login: key)
-        let git = try XCTUnwrap(menu.item(withTitle: "Git 签名")?.submenu)
-        let ssh = try XCTUnwrap(menu.item(withTitle: "SSH 登录")?.submenu)
         func emit(_ signing: SlotStatus, _ login: SlotStatus, _ grant: PINAuthorization) throws {
             let status = ServiceStatus("ready", token: "A", message: "已连接", git: signing, ssh: login,
                                        bindings: bindings, pinAuthorization: grant)
             model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
-            controller.menuNeedsUpdate(git)
-            controller.menuNeedsUpdate(ssh)
-            XCTAssertFalse(menu.items.contains { $0.title.contains("暂停") || $0.title.contains("恢复") })
             XCTAssertEqual(model.status.pinAuthorization, grant)
             XCTAssertTrue(model.canEditBindings)
         }
         try emit(.needsPIN, .needsPIN, .idle)
-        let action = try XCTUnwrap(menu.item(withTitle: "输入 PIN"))
-        XCTAssertTrue(action.isEnabled)
-        for submenu in [git, ssh] {
-            XCTAssertEqual(submenu.item(withTitle: "暂停接管")?.isEnabled, false)
-            XCTAssertNil(submenu.item(withTitle: "输入 PIN"))
-        }
+        XCTAssertEqual(model.status.deviceAction, .enterPIN)
+        XCTAssertTrue(model.status.canPerformDeviceAction)
+        XCTAssertNil(model.status.pauseOperation(for: .git, enabled: true))
+        XCTAssertNil(model.status.pauseOperation(for: .login, enabled: true))
+        XCTAssertTrue(model.status.sshNotice?.contains("输入 PIN") == true)
         try emit(.needsPIN, .needsPIN, .authorizing)
-        XCTAssertFalse(action.isEnabled) // Waiting for verification, no live window.
+        XCTAssertFalse(model.status.canPerformDeviceAction) // Waiting for verification, no live window.
         try emit(.paired(key.key), .paired(key.key), .authorized)
-        XCTAssertIdentical(action, menu.item(withTitle: "取消授权"))
-        XCTAssertTrue(action.isEnabled)
-        let preferences = [git.items.first?.state, ssh.items.first?.state]
+        XCTAssertEqual(model.status.deviceAction, .revoke)
+        XCTAssertTrue(model.status.canPerformDeviceAction)
+        let gitPreference = model.managesGit
+        let sshPreference = model.sshSettings
         try emit(.paused, .paired(key.key), .authorized)
-        XCTAssertEqual(git.items[1].title, "恢复接管")
-        XCTAssertEqual(ssh.items[1].title, "暂停接管")
+        XCTAssertEqual(model.status.pauseOperation(for: .git, enabled: true), .resume)
+        XCTAssertEqual(model.status.pauseOperation(for: .login, enabled: true), .pause)
         XCTAssertEqual(model.status.gitSummary(enabled: true), "已暂停")
-        XCTAssertTrue(controller.pauseCommand(.git, enabled: true).isEnabled)
-        XCTAssertFalse(controller.pauseCommand(.git, enabled: false).isEnabled)
+        XCTAssertNil(model.status.pauseOperation(for: .git, enabled: false))
         try emit(.paused, .paused, .authorized)
-        XCTAssertEqual(action.title, "取消授权")
-        XCTAssertEqual(ssh.items[1].title, "恢复接管")
+        XCTAssertEqual(model.status.deviceAction, .revoke)
+        XCTAssertEqual(model.status.pauseOperation(for: .login, enabled: true), .resume)
+        XCTAssertNil(model.status.pauseOperation(for: .login, enabled: false))
         try emit(.paused, .paused, .idle)
-        XCTAssertEqual(action.title, "输入 PIN")
-        XCTAssertTrue(action.isEnabled)
+        XCTAssertEqual(model.status.deviceAction, .enterPIN)
+        XCTAssertTrue(model.status.canPerformDeviceAction)
         try emit(.needsPIN, .paused, .idle)
         XCTAssertEqual(model.status.gitSummary(enabled: true), "待输入 PIN")
         XCTAssertEqual(model.status.sshSummary(enabled: true), "已暂停")
-        XCTAssertEqual([git.items.first?.state, ssh.items.first?.state], preferences)
+        XCTAssertEqual(model.managesGit, gitPreference)
+        XCTAssertEqual(model.sshSettings, sshPreference)
     }
 
     @MainActor func testNonCachingKeysDoNotOfferASharedPINAction() throws {
@@ -284,8 +354,8 @@ final class MenuTests: XCTestCase {
             for slot: SlotStatus in [.paired(key.key), .paused] {
                 let status = ServiceStatus("ready", message: "已连接", git: slot, bindings: KeyBindings(git: key))
                 model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
-                XCTAssertFalse(model.signingMenu.menu.items.contains { !$0.isHidden && ["输入 PIN", "取消授权"].contains($0.title) })
-                XCTAssertTrue(model.signingMenu.pauseCommand(.git, enabled: true).isEnabled)
+                XCTAssertNil(model.status.deviceAction)
+                XCTAssertNotNil(model.status.pauseOperation(for: .git, enabled: true))
             }
         }
     }

@@ -2,76 +2,134 @@ import AppKit
 import SigningShared
 import SwiftUI
 
-extension SigningMenu {
-    func sshOptions() -> [NSMenuItem] {
-        let settings = model.sshSettings
-        var items = [command("接管 SSH 登录", checked: settings.enabled) { model in
-            var next = model.sshSettings
-            next.enabled.toggle()
-            model.setSSH(next)
-        }, pauseCommand(.login, enabled: settings.enabled), NSMenuItem.separator()]
-        items += slotOptions(.login)
-        items.append(command("复制 SSH 配置") { _ in copyToClipboard(LoginHostList.include) })
-        guard settings.enabled else { return items }
-        items.append(.separator())
-        if let status = model.sshStatus {
-            switch status.phase {
-            case .noHosts:
-                items += [command("添加白名单主机…", enabled: model.canEditSSHHosts) { $0.editSSHHosts() }, .separator()]
-            case .confirmHosts:
-                items += [note("请核对服务器白名单并保存"), .separator()]
-            case .paused:
-                items += [note("锁屏期间暂停 SSH 登录"), .separator()]
-            case .failed(let error):
-                items += [note(error), .separator()]
-            case .ready:
-                if status.needsConfigUpdate {
-                    items += [note("重新保存白名单后，首次连接可确认服务器指纹"), .separator()]
-                }
-            }
-            items.append(command("本次 SSH 签名记录…") { $0.showSSHHistory() })
-            if status.phase != .noHosts {
-                items.append(command("服务器白名单…", enabled: model.canEditSSHHosts) { $0.editSSHHosts() })
-            }
+extension ServiceStatus {
+    var sshNotice: String? {
+        switch ssh {
+        case .keyError(let error), .failed(let error): return error
+        case .needsPIN: return "请在首页选择“输入 PIN”，授权本次连接。"
+        case .unbound: return "请在“密钥与配置”中选择登录密钥。"
+        default: break
         }
-        items.append(command("锁屏时允许 SSH 登录", checked: settings.allowLocked) { model in
-            var next = model.sshSettings
-            next.allowLocked.toggle()
-            model.setSSH(next)
-        })
-        if settings.allowLocked, model.status.bindings.login?.pin == .always {
-            items.append(note("PIN Always 要求每次输入 PIN，锁屏时暂停登录"))
+        switch login?.phase {
+        case .noHosts: return "请先添加使用 YubiKey 登录的主机。"
+        case .confirmHosts: return "请核对服务器白名单并重新保存。"
+        case .paused: return "锁屏期间暂停 SSH 登录。"
+        case .failed(let error): return error
+        case .ready where login?.needsConfigUpdate == true:
+            return "重新保存白名单后，首次连接可确认服务器指纹。"
+        default: return nil
         }
-        return items
     }
 }
 
-extension SigningModel {
-    private func textArea(_ alert: NSAlert, content: String) -> NSTextView {
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 185))
-        scroll.hasVerticalScroller = true
-        let text = NSTextView(frame: scroll.contentView.bounds)
-        text.isEditable = false
-        text.isRichText = false
-        text.isVerticallyResizable = true
-        text.textContainer?.widthTracksTextView = true
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        text.string = content
-        scroll.documentView = text
-        alert.accessoryView = scroll
-        alert.window.initialFirstResponder = text
-        return text
+extension PanelPageView {
+    private func setting(_ keyPath: WritableKeyPath<LoginSettings, Bool>) -> Binding<Bool> {
+        let token = status.token
+        return Binding {
+            model.sshSettings[keyPath: keyPath]
+        } set: { value in
+            guard model.status.token == token, model.status.consoleUnlocked else { return }
+            var next = model.sshSettings
+            next[keyPath: keyPath] = value
+            model.setSSH(next)
+        }
     }
 
-    fileprivate func showSSHHistory() {
-        let alert = NSAlert()
-        alert.messageText = "本次 SSH 签名记录"
-        alert.informativeText = "最多显示 20 条 SSH 签名请求，含远程用户名和 SSH 主机名。签名成功后，服务器仍需完成认证。"
-        let events = sshStatus?.recent ?? []
-        _ = textArea(alert, content: events.isEmpty ? "暂无记录" : events.joined(separator: "\n\n"))
-        alert.addButton(withTitle: "关闭")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+    private var settings: LoginSettings { model.sshSettings }
+    private var binding: KeyBinding? { model.canEditBindings ? status.bindings.login : nil }
+    private var hostCount: String? {
+        if case .ready(let count) = status.login?.phase { return "\(count) 台" }
+        return nil
+    }
+
+    var sshOverview: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            section {
+                Toggle(isOn: setting(\.enabled)) {
+                    rowLabel("用 YubiKey 登录指定主机", icon: "key")
+                }
+                .padding(.horizontal, 12).frame(height: 38)
+                Divider()
+                Toggle(isOn: setting(\.allowLocked)) {
+                    rowLabel("锁屏时仍允许登录", icon: "lock")
+                }
+                .padding(.horizontal, 12).frame(height: 38)
+                .disabled(!settings.enabled)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            if settings.enabled && settings.allowLocked && binding?.pin == .always {
+                hint("这把密钥每次都要输入 PIN，锁屏时仍会暂停登录。")
+            }
+            if settings.enabled, let notice = status.sshNotice { hint(notice) }
+            section {
+                pauseButton(.login, enabled: settings.enabled)
+                Divider()
+                row("管理指定主机", icon: "desktopcomputer", detail: hostCount) { navigation?.push(.hosts) }
+                    .disabled(!model.canEditSSHHosts)
+                Divider()
+                row("查看签名记录", icon: "clock") { navigation?.push(.sshHistory) }
+                    .disabled(!settings.enabled || model.sshStatus == nil)
+            }
+            section {
+                row("密钥与配置", icon: "slider.horizontal.3") { navigation?.push(.sshKey) }
+            }
+        }
+    }
+
+    var sshSetup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            keyDetails(.login, enabled: settings.enabled)
+            if settings.enabled, status.ssh != .unbound, let notice = status.sshNotice { hint(notice) }
+            Text("首次设置").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 3)
+            section {
+                PanelCopyButton(title: "复制登录公钥", value: binding?.publicKey, step: 1, detail: "添加到服务器或托管平台的账号")
+                Divider()
+                Button { navigation?.push(.hosts) } label: {
+                    SetupRow(number: 2, title: "管理指定主机",
+                             detail: settings.enabled ? "填写连接时使用的域名或别名" : "请先开启“用 YubiKey 登录指定主机”",
+                             symbol: "chevron.right")
+                }
+                .buttonStyle(PanelRowStyle())
+                .disabled(!model.canEditSSHHosts)
+                Divider()
+                PanelCopyButton(title: "复制 SSH 配置行", value: LoginHostList.include, step: 3, detail: "粘贴到 ~/.ssh/config 开头")
+            }
+        }
+    }
+
+    var hosts: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if model.canEditSSHHosts, let edit = model.sshStatus?.editor {
+                if let notice = status.sshNotice { hint(notice) }
+                let names = edit.text.split(separator: "\n")
+                if !names.isEmpty {
+                    section {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(names, id: \.self) { name in
+                                    Text(String(name)).font(.system(.body, design: .monospaced))
+                                        .textSelection(.enabled).padding(.vertical, 7)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: min(CGFloat(names.count) * 32 + 4, 216))
+                    }
+                }
+                Text("按域名或别名精确匹配，未列出的主机沿用原 SSH 配置。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button(names.isEmpty ? "添加主机…" : "编辑白名单…") {
+                    guard model.sshStatus?.editor?.session == edit.session else { return }
+                    dismissPopover()
+                    model.editSSHHosts()
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                hint("登录密钥就绪后可管理主机。")
+            }
+        }
     }
 }
 
@@ -109,7 +167,7 @@ struct SSHHostEditor: View {
                 Text("最多 \(LoginHostList.limit) 个主机，精确匹配。未列出的主机沿用原 SSH 配置。")
                     .foregroundStyle(.secondary)
             }
-            Text("首次使用时，请点按“复制 SSH 配置”，将复制的内容粘贴到 ~/.ssh/config 开头。")
+            Text("首次使用时，请在“SSH 登录 → 密钥与配置”中点按“复制 SSH 配置行”，粘贴到 ~/.ssh/config 开头。")
                 .font(.callout)
             HStack {
                 if saving {

@@ -9,6 +9,9 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     @Published private(set) var status = ServiceStatus("starting", message: "正在连接服务") {
         didSet {
             if let check = ownerCheck, !status.canApply(check.command) { cancelOwnerCheck() }
+            if token != oldValue.token || !status.consoleUnlocked || (oldValue.state == "ready" && state != "ready") {
+                menuPanel.closeAll()
+            }
             if token != oldValue.token || !canEditBindings || status.bindings != oldValue.bindings {
                 bindingEditor?.close()
             }
@@ -16,15 +19,14 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
             bindingEditor?.standardWindowButton(.closeButton)?.isEnabled = !status.savingBindings
             hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
             if state != oldValue.state { updateStatusIcon() }
-            signingMenu.refresh()
         }
     }
     var state: String { status.state }
     var sshStatus: LoginStatus? { status.login }
     private var token: String { status.token }
     private var serial: Int { Int(status.serial ?? 0) }
-    private(set) var loginStatus = SMAppService.mainApp.status
-    private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
+    @Published private(set) var loginStatus = SMAppService.mainApp.status
+    @Published private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
     @Published private(set) var sshSettings: LoginSettings = {
         guard let data = UserDefaults.standard.data(forKey: "sshLoginSettings"),
               let settings = try? JSONDecoder().decode(LoginSettings.self, from: data) else { return LoginSettings() }
@@ -33,7 +35,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     private var bindingEditor: NSWindow?
     private var hostEditor: NSWindow?
     private var statusItem: NSStatusItem?
-    private(set) lazy var signingMenu = SigningMenu(model: self)
+    let menuPanel = MenuPanel()
     @Published private var ownerCheck: (command: Control, context: LAContext)?
     var authenticating: Bool { ownerCheck != nil }
     private var process: Process?
@@ -47,7 +49,9 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         signal(SIGPIPE, SIG_IGN)
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.behavior = .terminationOnRemoval
-        item.menu = signingMenu.menu
+        item.button?.target = self
+        item.button?.action = #selector(toggleMenu(_:))
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
         statusItem = item
         updateStatusIcon()
         start()
@@ -228,9 +232,14 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     func setManagesGit(_ enabled: Bool) {
         guard managesGit != enabled else { return }
         managesGit = enabled
-        signingMenu.refresh()
         UserDefaults.standard.set(managesGit, forKey: "manageGitSigning")
         send(managesGit ? .enableGit : .disableGit)
+    }
+
+    @objc private func toggleMenu(_ button: NSStatusBarButton) {
+        guard !quitting, status.consoleUnlocked else { return }
+        refreshLoginStatus()
+        menuPanel.toggle(for: self, relativeTo: button)
     }
 
     func setSSH(_ settings: LoginSettings) {
@@ -238,7 +247,6 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
               let data = try? JSONEncoder().encode(settings) else { return }
         closeHostEditor()
         sshSettings = settings
-        signingMenu.refresh()
         UserDefaults.standard.set(data, forKey: "sshLoginSettings")
         send(.configureLogin)
     }
@@ -305,28 +313,8 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if !status.scanning, !usingCurrentScan || status.inventoryID == nil { send(.scanSlots) }
     }
 
-    func showSigningHistory() {
-        let events = SigningHistory.recent(in: SigningHistory.runtime).reversed()
-        let alert = NSAlert()
-        alert.messageText = "最近 Git 签名记录"
-        if events.isEmpty {
-            alert.informativeText = "暂无可读取的签名记录。使用此版本的 Helper 提交后可在这里查看。"
-        } else {
-            alert.informativeText = "最近 \(events.count) 条，最新在上。转交记录表示已选择原 SSH 签名程序。"
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 465, height: 220))
-            scroll.hasVerticalScroller = true
-            let text = NSTextView(frame: scroll.contentView.bounds)
-            text.isEditable = false
-            text.isVerticallyResizable = true
-            text.textContainer?.widthTracksTextView = true
-            text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            text.string = events.map(\.description).joined(separator: "\n\n")
-            scroll.documentView = text
-            alert.accessoryView = scroll
-        }
-        alert.addButton(withTitle: "关闭")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+    func refreshLoginStatus() {
+        loginStatus = SMAppService.mainApp.status
     }
 
     func toggleLogin() {
@@ -338,7 +326,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
             let alert = NSAlert(error: error)
             alert.runModal()
         }
-        loginStatus = SMAppService.mainApp.status
+        refreshLoginStatus()
     }
 
     private func cleanAbandonedSession(reportError: Bool) -> Bool {
@@ -358,6 +346,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         cancelOwnerCheck()
+        menuPanel.closeAll()
         bindingEditor?.close()
         closePanel()
         closeHostEditor()
