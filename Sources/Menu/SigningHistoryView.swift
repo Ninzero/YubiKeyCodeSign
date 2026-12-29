@@ -15,6 +15,10 @@ struct HistoryItem: Hashable {
     struct Fingerprint: Hashable {
         let label: String
         let value: String
+
+        static func signingKey(_ value: String, outcome: SigningOutcome) -> Self {
+            Self(label: outcome == .signed ? "签名公钥指纹" : "请求的公钥指纹", value: value)
+        }
     }
 
     let time: Date
@@ -47,7 +51,7 @@ struct HistoryItem: Hashable {
             note = nil
         }
         if let key = event.requested, key == event.active {
-            fingerprints = [Fingerprint(label: outcome == .signed ? "签名公钥指纹" : "请求的公钥指纹", value: key)]
+            fingerprints = [.signingKey(key, outcome: outcome)]
         } else {
             fingerprints = [
                 event.requested.map { Fingerprint(label: "Git 请求的公钥指纹", value: $0) },
@@ -67,7 +71,11 @@ struct HistoryItem: Hashable {
         }
         reason = outcome == .fallback ? "预检未通过，沿用原 SSH 配置" : nil
         note = outcome == .fallback ? "本次预检未选用 YubiKey。无法确认后续使用的密钥或登录结果。" : nil
-        fingerprints = []
+        if outcome != .fallback, let key = event.fingerprint {
+            fingerprints = [.signingKey(key, outcome: outcome)]
+        } else {
+            fingerprints = []
+        }
     }
 }
 

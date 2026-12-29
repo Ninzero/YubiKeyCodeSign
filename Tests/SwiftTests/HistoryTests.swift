@@ -238,6 +238,24 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(try fm.contentsOfDirectory(atPath: store.directory.path).isEmpty)
     }
 
+    func testSSHHistoryPreservesOlderRecordsWithoutFingerprints() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let legacy = Data(#"[{"time":1,"outcome":"signed","target":"user@example"}]"#.utf8)
+        try legacy.write(to: store.directory.appendingPathComponent("ssh-history.json"))
+
+        var login = LoginHistory(store: store)
+        let key = LoginSettings.fingerprint(Data([1]))
+        login.record(.signed, target: "user@example", fingerprint: key)
+        let events = store.recentLogins()
+        XCTAssertEqual(events.map(\.fingerprint), [key, nil])
+        let old = try XCTUnwrap(events.last)
+        XCTAssertTrue(HistoryItem(login: old).fingerprints.isEmpty)
+    }
+
     func testSSHHistorySurvivesNewSessionAndRestartWithRawDatesAndLimit() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }
@@ -245,10 +263,12 @@ final class HistoryTests: XCTestCase {
         var login = LoginHistory(store: store)
         let start = Date(timeIntervalSinceReferenceDate: 123.5)
         let target = "user@long-name.example.com"
+        let first = LoginSettings.fingerprint(Data([1]))
+        let second = LoginSettings.fingerprint(Data([2]))
         for index in 0..<19 {
-            login.record(.signed, target: target, at: start.addingTimeInterval(Double(index)))
+            login.record(.signed, target: target, fingerprint: first, at: start.addingTimeInterval(Double(index)))
         }
-        login.record(.failed, target: target, at: start.addingTimeInterval(19))
+        login.record(.failed, target: target, fingerprint: second, at: start.addingTimeInterval(19))
         login.record(.fallback, target: "build-box", at: start.addingTimeInterval(20))
         var status = LoginStatus()
         status.recent = LoginHistory(store: store).recent
@@ -262,7 +282,12 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(items.prefix(3).map(\.title), ["build-box", target, target])
         XCTAssertEqual(items.prefix(3).map(\.status), ["未接管", "签名失败", "已签名"])
         XCTAssertEqual(items.compactMap(\.reason), ["预检未通过，沿用原 SSH 配置"])
-        XCTAssertTrue(items.allSatisfy { $0.fingerprints.isEmpty })
+        XCTAssertNil(status.recent.first?.fingerprint)
+        XCTAssertEqual(items.prefix(3).map(\.fingerprints), [
+            [],
+            [.init(label: "请求的公钥指纹", value: second)],
+            [.init(label: "签名公钥指纹", value: first)]
+        ])
         let path = store.directory.appendingPathComponent("ssh-history.json").path
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
         XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)

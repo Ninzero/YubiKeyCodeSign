@@ -669,6 +669,7 @@ final class SigningService {
             loginStatus.phase = .noHosts
             return
         }
+        let fingerprint = LoginSettings.fingerprint(key)
         try login.start(key: key, hosts: hosts, available: { [weak self] in
             guard let self else { return false }
             return (try? self.requireAttachment(expected, signing: access)) != nil
@@ -682,7 +683,8 @@ final class SigningService {
             let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(remote),
                                          token: expected, access: access)
             if access === self.loginSession {
-                self.loginHistory.record(result == SSHAgentProtocol.failure ? .failed : .signed, target: remote)
+                let outcome: SigningOutcome = result == SSHAgentProtocol.failure ? .failed : .signed
+                self.loginHistory.record(outcome, target: remote, fingerprint: fingerprint)
                 self.updateStatus()
             }
             return result

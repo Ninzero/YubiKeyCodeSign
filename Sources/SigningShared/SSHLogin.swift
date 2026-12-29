@@ -34,6 +34,8 @@ package struct LoginEvent: Codable, Equatable, Sendable {
     package let outcome: SigningOutcome
     // Only an alias is known during a probe. Signing also supplies the remote username.
     package let target: String
+    // Older records and rejected probes have no signing key fingerprint.
+    package let fingerprint: String?
 }
 
 package struct LoginStatus: Codable, Equatable, Sendable {
