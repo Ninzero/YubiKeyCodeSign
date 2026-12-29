@@ -84,6 +84,7 @@ final class LoginAgent {
     }
 
     func start(key: Data, hosts: LoginHostList, available: @escaping @MainActor () -> Bool,
+               probeRejected: @escaping @MainActor (String) -> Void = { _ in },
                sign: @escaping @MainActor (SSHLoginProtocol.Authentication) async -> Data) throws {
         stop()
         guard !hosts.routes.isEmpty else { return }
@@ -102,7 +103,13 @@ final class LoginAgent {
                     if peer.path == probePath {
                         guard let parent = LoginProcess(pid: peer.parent), parent.path == clientPath else { return denied }
                         return { frame in
-                            guard frame == Data([11]), available(), grants.issue(to: parent) else { return SSHAgentProtocol.failure }
+                            guard frame == Data([11]) else { return SSHAgentProtocol.failure }
+                            // A rejected Match exec probe leaves OpenSSH on its original configuration.
+                            // A later refusal on the signing connection is not a fallback.
+                            guard available(), grants.issue(to: parent) else {
+                                probeRejected(route.host)
+                                return SSHAgentProtocol.failure
+                            }
                             return SSHLoginProtocol.identity(key)
                         }
                     }

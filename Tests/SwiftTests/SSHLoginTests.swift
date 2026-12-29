@@ -427,7 +427,9 @@ final class SSHLoginTests: XCTestCase {
         let parent = try XCTUnwrap(LoginProcess(pid: getppid()))
         let agent = await LoginAgent(runtime: root, clientPath: parent.path)
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
-        try await agent.start(key: f.key, hosts: hosts, available: { true }, sign: { _ in
+        try await agent.start(key: f.key, hosts: hosts, available: { true }, probeRejected: { _ in
+            XCTFail("Neither a successful probe nor an unrelated request is a fallback")
+        }, sign: { _ in
             XCTFail("Readiness checks must never sign")
             return SSHAgentProtocol.failure
         })
@@ -442,8 +444,17 @@ final class SSHLoginTests: XCTestCase {
         let env = ["SSH_AUTH_SOCK": root.appendingPathComponent("login-\(route).sock").path]
         XCTAssertThrowsError(try runCommand("/usr/bin/ssh-keygen", ["-Y", "sign", "-n", "git", "-U", "-f", file.path],
                                             in: root, env: env, input: Data("git".utf8)))
-        try await agent.start(key: f.key, hosts: hosts, available: { false }, sign: { _ in SSHAgentProtocol.failure })
+        let declined = expectation(description: "One declined probe for the verified alias")
+        try await agent.start(key: f.key, hosts: hosts, available: { false }, probeRejected: { host in
+            XCTAssertEqual(host, "example")
+            declined.fulfill()
+        }, sign: { _ in
+            XCTFail("A declined probe cannot sign")
+            return SSHAgentProtocol.failure
+        })
+        XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: changed))
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
+        await fulfillment(of: [declined], timeout: 1)
         try await agent.start(key: f.key, hosts: LoginHostList(""), available: { true }, sign: { _ in SSHAgentProtocol.failure })
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
         await agent.stop()
@@ -592,6 +603,16 @@ final class SSHLoginTests: XCTestCase {
                     do { try connect(hosts, expect: "login.pub", loginKey: signer.key.blob) }
                     catch { await agent.stop(); throw error }
                 }
+                let rejected = expectation(description: "OpenSSH used its original agent after a declined probe")
+                try await agent.start(key: f.key, hosts: hosts, available: { false }, probeRejected: { alias in
+                    XCTAssertEqual(alias, "login.invalid")
+                    rejected.fulfill()
+                }) { _ in
+                    XCTFail("The original agent should sign")
+                    return SSHAgentProtocol.failure
+                }
+                try connect(hosts, expect: "backup.pub")
+                await fulfillment(of: [rejected], timeout: 1)
                 await agent.stop()
                 try connect(hosts, expect: "backup.pub")
             }

@@ -29,6 +29,13 @@ package struct LoginHostEdit: Codable, Equatable, Sendable {
     }
 }
 
+package struct LoginEvent: Codable, Equatable, Sendable {
+    package let time: Date
+    package let outcome: SigningOutcome
+    // Only an alias is known during a probe. Signing also supplies the remote username.
+    package let target: String
+}
+
 package struct LoginStatus: Codable, Equatable, Sendable {
     package enum Phase: Codable, Equatable, Sendable {
         case confirmHosts, noHosts
@@ -46,7 +53,12 @@ package struct LoginStatus: Codable, Equatable, Sendable {
     package var needsConfigUpdate = false
     package var savingHosts = false
     package var hostSaveError: String?
-    package var recent: [String] = []
+    package private(set) var recent: [LoginEvent] = []
+
+    package mutating func record(_ outcome: SigningOutcome, target: String, at time: Date = Date()) {
+        recent.insert(LoginEvent(time: time, outcome: outcome, target: target), at: 0)
+        recent = Array(recent.prefix(20))
+    }
 
     package init() {}
 }

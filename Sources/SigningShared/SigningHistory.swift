@@ -1,15 +1,28 @@
 import Darwin
 import Foundation
 
+package enum SigningOutcome: String, Codable, Sendable {
+    case signed, failed, fallback
+}
+
 package enum SigningReason: String, Codable {
     case signed, hardwareFailed, keyMismatch, noSession, unsafeRuntime, unreadableKey, agentUnreachable, agentRefused
     case unsupportedRequest, inputUnavailable, signatureExists, outputFailed, fallbackUnavailable, retryOriginal
 
-    var action: String {
+    package var outcome: SigningOutcome {
         switch self {
-        case .signed: return "YubiKey 已签名"
-        case .hardwareFailed, .outputFailed, .fallbackUnavailable, .retryOriginal: return "签名失败"
-        default: return "转交原 SSH 签名程序"
+        case .signed: .signed
+        case .hardwareFailed, .outputFailed, .fallbackUnavailable, .retryOriginal: .failed
+        case .keyMismatch, .noSession, .unsafeRuntime, .unreadableKey, .agentUnreachable, .agentRefused,
+             .unsupportedRequest, .inputUnavailable, .signatureExists: .fallback
+        }
+    }
+
+    package var action: String {
+        switch outcome {
+        case .signed: "YubiKey 已签名"
+        case .failed: "签名失败"
+        case .fallback: "转交原 SSH 签名程序"
         }
     }
 
@@ -34,10 +47,10 @@ package enum SigningReason: String, Codable {
 }
 
 package struct SigningEvent: Codable {
-    let time: Date
+    package let time: Date
     package let reason: SigningReason
-    let requested: String?
-    let active: String?
+    package let requested: String?
+    package let active: String?
 
     package var description: String {
         var line = "\(time.formatted(date: .abbreviated, time: .standard))  \(reason.action) · \(reason.explanation)"

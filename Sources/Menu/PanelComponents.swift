@@ -61,7 +61,7 @@ extension PanelPageView {
     }
 }
 
-private struct RowFocus: ViewModifier {
+struct RowFocus: ViewModifier {
     let navigates: Bool
     @FocusState private var focused: Bool
 
@@ -116,27 +116,34 @@ struct PanelCopyButton: View {
     let value: String?
     var step: Int?
     var detail: String = ""
+
+    var body: some View {
+        if !detail.isEmpty {
+            ClipboardButton(value: value) { copied in
+                SetupRow(number: step, title: copied ? "已复制" : title,
+                         detail: detail, symbol: copied ? "checkmark" : "doc.on.doc")
+            }
+            .buttonStyle(PanelRowStyle())
+        } else {
+            ClipboardButton(value: value) { copied in Text(copied ? "已复制指纹" : title) }
+        }
+    }
+}
+
+struct ClipboardButton<Content: View>: View {
+    let value: String?
+    let label: (Bool) -> Content
     typealias Feedback = State<Bool>
     @Feedback private var copied = false
 
     var body: some View {
-        Group {
-            if !detail.isEmpty {
-                Button(action: copy) {
-                    SetupRow(number: step, title: copied ? "已复制" : title,
-                             detail: detail, symbol: copied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(PanelRowStyle())
-            } else {
-                Button(copied ? "已复制指纹" : title, action: copy)
+        Button(action: copy) { label(copied) }
+            .disabled(value == nil)
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                if !Task.isCancelled { copied = false }
             }
-        }
-        .disabled(value == nil)
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            if !Task.isCancelled { copied = false }
-        }
     }
 
     private func copy() {

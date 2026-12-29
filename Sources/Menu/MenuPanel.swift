@@ -14,7 +14,8 @@ enum MenuPage: Hashable {
         case .gitKey: "签名密钥"
         case .sshKey: "登录密钥"
         case .hosts: "指定主机"
-        case .gitHistory, .sshHistory: "签名记录"
+        case .gitHistory: "Git 签名记录"
+        case .sshHistory: "SSH 签名记录"
         }
     }
 

@@ -24,8 +24,10 @@ struct PanelPageView: View {
             case .hosts: hosts
             case .gitHistory: GitHistoryView()
             case .sshHistory:
-                HistoryView(events: model.sshSettings.enabled ? model.sshStatus?.recent ?? [] : [],
-                            note: "仅保留本次最近 20 条请求。签名成功后，服务器仍需完成认证。")
+                let events = model.sshSettings.enabled ? model.sshStatus?.recent ?? [] : []
+                HistoryList(items: events.map(HistoryItem.init(login:)))
+                Text("本次最多保留 20 条，登录结果由服务器决定。")
+                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 3)
             case .settings: settingsPage
             }
         }
@@ -206,37 +208,4 @@ struct PanelPageView: View {
         hint("是否默认给提交签名，仍由仓库的 Git 设置决定。")
     }
 
-}
-
-private struct GitHistoryView: View {
-    typealias Events = State<[String]>
-    @Events private var events: [String] = []
-
-    var body: some View {
-        HistoryView(events: events, note: "最近 20 条记录，最新在上。转交表示已选择原 SSH 签名程序。")
-        Button("刷新记录", action: refresh)
-            .onAppear(perform: refresh)
-    }
-
-    private func refresh() {
-        events = SigningHistory.recent(in: SigningHistory.runtime).reversed().map(\.description)
-    }
-}
-
-private struct HistoryView: View {
-    let events: [String]
-    let note: String
-
-    var body: some View {
-        ScrollView {
-            Text(events.isEmpty ? "暂无记录" : events.joined(separator: "\n\n"))
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-        }
-        .frame(height: 224)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
-        Text(note).font(.callout).foregroundStyle(.secondary)
-    }
 }

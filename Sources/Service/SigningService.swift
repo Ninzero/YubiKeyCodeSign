@@ -670,16 +670,17 @@ final class SigningService {
         try login.start(key: key, hosts: hosts, available: { [weak self] in
             guard let self else { return false }
             return (try? self.requireAttachment(expected, signing: access)) != nil
+        }, probeRejected: { [weak self] host in
+            guard let self, access === self.loginSession, !Task.isCancelled else { return }
+            self.loginStatus.record(.fallback, target: host)
+            self.updateStatus()
         }, sign: { [weak self] request in
             guard let self else { return SSHAgentProtocol.failure }
             let remote = "\(request.username)@\(request.originalHost)"
             let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(remote),
                                          token: expected, access: access)
             if access === self.loginSession {
-                let outcome = result == SSHAgentProtocol.failure ? "签名失败" : "已签名"
-                let time = Date().formatted(date: .abbreviated, time: .standard)
-                self.loginStatus.recent.insert("\(time)  \(outcome)  \(remote)", at: 0)
-                self.loginStatus.recent = Array(self.loginStatus.recent.prefix(20))
+                self.loginStatus.record(result == SSHAgentProtocol.failure ? .failed : .signed, target: remote)
                 self.updateStatus()
             }
             return result
