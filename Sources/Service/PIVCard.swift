@@ -41,6 +41,7 @@ struct SlotError: LocalizedError {
 struct CardIdentity: Sendable {
     let pairing: PairedDevice
     let reader: String
+    let deviceType: String?
 }
 
 struct PIVCard: Sendable {
@@ -72,7 +73,7 @@ struct PIVCard: Sendable {
                 defer { connection.close(error: nil) }
                 try checkAttachment()
                 let card: PIVCard
-                do { card = try await identify(connection, reader: reader, trust: trust, serial: serial, expected: expected?.pairing) }
+                do { card = try await identify(connection, reader: reader, trust: trust, serial: serial, expected: expected) }
                 catch { identityError = error; continue }
                 try Task.checkCancellation()
                 try checkAttachment()
@@ -87,20 +88,26 @@ struct PIVCard: Sendable {
     }
 
     private static func identify(_ connection: CardConnection, reader: String, trust: DeviceTrust,
-                                 serial: UInt?, expected: PairedDevice?) async throws -> PIVCard {
+                                 serial: UInt?, expected: CardIdentity?) async throws -> PIVCard {
+        // Discovery can switch applets. Read the display name once, before opening PIV.
+        let deviceType = if let expected {
+            expected.deviceType
+        } else {
+            try? await YubiKey(connection: connection).deviceName
+        }
         let domain = try await SecurityDomainSession.makeSession(connection: connection)
         let refs = try await domain.getKeyInformation().keys.filter { $0.kid == .scp11b }
         guard refs.count == 1 else { throw ServiceError("未找到唯一的 SCP11b 设备凭据。") }
         let bundle = try await domain.getCertificateBundle(for: refs[0])
         let (key, fingerprint) = try trust.validate(bundle)
-        if let expected, expected.certificate != fingerprint { throw DeviceMismatch() }
+        if let expected, expected.pairing.certificate != fingerprint { throw DeviceMismatch() }
         let params = try SCP11KeyParams(keyRef: refs[0], pkSdEcka: key)
         let session = try await PIVSession.makeSession(connection: connection, scpKeyParams: params)
         let actual = try await session.getSerialNumber()
         let pairing = PairedDevice(serial: actual, certificate: fingerprint)
-        guard expected == nil || expected == pairing else { throw DeviceMismatch() }
+        if let expected, expected.pairing != pairing { throw DeviceMismatch() }
         guard serial == nil || serial == actual else { throw ServiceError("设备序列号与目标不符。") }
-        return PIVCard(session: session, identity: CardIdentity(pairing: pairing, reader: reader))
+        return PIVCard(session: session, identity: CardIdentity(pairing: pairing, reader: reader, deviceType: deviceType))
     }
 
     func checkPINAttempts(minimum: Int) async throws {

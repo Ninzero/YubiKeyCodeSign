@@ -114,6 +114,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
     package let token: String
     package let message: String
     package let paired: Bool
+    package let deviceType: String?
     package let serial: UInt?
     package let certificate: String?
     package let git: SlotStatus?
@@ -133,7 +134,8 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
     package subscript(_ purpose: KeyPurpose) -> SlotStatus? { purpose == .git ? git : ssh }
 
     package init(_ state: String, token: String = "", message: String, paired: Bool = false,
-                 serial: UInt? = nil, certificate: String? = nil, git: SlotStatus? = nil, gitError: String? = nil,
+                 deviceType: String? = nil, serial: UInt? = nil, certificate: String? = nil,
+                 git: SlotStatus? = nil, gitError: String? = nil,
                  ssh: SlotStatus? = nil, login: LoginStatus? = nil, bindings: KeyBindings = .init(),
                  slots: [SlotInfo] = [], scanning: Bool = false, inventoryID: UUID? = nil,
                  bindingError: String? = nil, savingBindings: Bool = false, consoleUnlocked: Bool = true,
@@ -142,6 +144,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
         self.token = token
         self.message = message
         self.paired = paired
+        self.deviceType = deviceType
         self.serial = serial
         self.certificate = certificate
         self.git = git

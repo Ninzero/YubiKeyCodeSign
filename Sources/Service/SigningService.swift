@@ -94,7 +94,8 @@ final class SigningService {
 
     private func status(_ state: String, _ message: String) {
         let event = ServiceStatus(state, token: token, message: message, paired: pair != nil,
-                                  serial: identity?.pairing.serial, certificate: identity?.pairing.certificate,
+                                  deviceType: identity?.deviceType, serial: identity?.pairing.serial,
+                                  certificate: identity?.pairing.certificate,
                                   git: gitSession.status, gitError: gitError, ssh: loginSession.status,
                                   login: currentLoginStatus, bindings: bindings, slots: inventory?.slots ?? [],
                                   scanning: scanning, inventoryID: inventory?.id, bindingError: bindingError,

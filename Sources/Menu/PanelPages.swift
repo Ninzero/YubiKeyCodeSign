@@ -77,15 +77,24 @@ struct PanelPageView: View {
         let ready = status.state == "ready"
         return HStack(spacing: 8) {
             Image(systemName: status.keySymbolName)
-            Text(status.deviceTitle).font(.headline).fixedSize()
-            Spacer()
-            Circle().fill(ready ? Color.green : status.state == "absent" ? Color.secondary : Color.orange)
-                .frame(width: 7, height: 7)
-            Text(status.message).font(.callout).foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 18))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status.deviceTitle).font(.system(size: 14, weight: .semibold))
+                if let serial = status.deviceSerialLine {
+                    Text(serial).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                }
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 5) {
+                Circle().fill(ready ? Color.green : status.state == "absent" ? Color.secondary : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(status.message).font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(.horizontal, 3)
-        .frame(minHeight: 25)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 38)
     }
 
     private var gitSummary: String {

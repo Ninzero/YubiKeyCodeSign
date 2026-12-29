@@ -46,7 +46,8 @@ enum ServiceMain {
                         let slots = try await card.inventory()
                         let device = card.identity.pairing
                         return ServiceStatus("inspect", message: "已验证设备证书和 SCP11b 通道。",
-                                             serial: device.serial, certificate: device.certificate, slots: slots)
+                                             deviceType: card.identity.deviceType, serial: device.serial,
+                                             certificate: device.certificate, slots: slots)
                     }
                 SigningService.emit(inspection)
                 return

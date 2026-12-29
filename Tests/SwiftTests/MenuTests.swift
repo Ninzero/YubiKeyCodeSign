@@ -5,6 +5,20 @@ import XCTest
 @testable import Service
 
 final class MenuTests: XCTestCase {
+    func testDeviceHeaderShowsModelAndFullSerialSeparately() throws {
+        let event = ServiceStatus("ready", message: "已连接", deviceType: "YubiKey 5 Nano", serial: 12345678,
+                                  pinAuthorization: .authorized)
+        let status = try JSONDecoder().decode(ServiceStatus.self, from: JSONEncoder().encode(event))
+        XCTAssertEqual(status.deviceTitle, "YubiKey 5 Nano")
+        XCTAssertEqual(status.deviceSerialLine, "Serial Number: 12345678")
+        XCTAssertEqual(status.deviceAction, .revoke)
+
+        let candidate = ServiceStatus("candidate", message: "待配对", deviceType: "YubiKey 5C NFC", serial: 0)
+        XCTAssertEqual(candidate.deviceTitle, "YubiKey 5C NFC")
+        XCTAssertNil(candidate.deviceSerialLine)
+        XCTAssertNil(ServiceStatus("absent", message: "等待插入").deviceSerialLine)
+    }
+
     @MainActor func testApplicationMenuKeepsEditorShortcutsWithoutASettingsCommand() throws {
         _ = NSApplication.shared
         let menu = YubiKeyCodeSignApp.makeMainMenu()
@@ -223,7 +237,8 @@ final class MenuTests: XCTestCase {
         var login = LoginStatus()
         login.phase = .ready(hostCount: 2)
         let sshOnly = ServiceStatus("ready", message: "已解锁", serial: 12345678, ssh: .paired(Data([1])), login: login)
-        XCTAssertEqual(sshOnly.deviceTitle, "YubiKey …5678")
+        XCTAssertEqual(sshOnly.deviceTitle, "YubiKey")
+        XCTAssertEqual(sshOnly.deviceSerialLine, "Serial Number: 12345678")
         XCTAssertEqual(sshOnly.gitSummary(enabled: false), "未接管")
         XCTAssertEqual(sshOnly.gitSummary(enabled: true), "正在检查")
         XCTAssertEqual(sshOnly.sshSummary(enabled: true), "就绪 · 2 台主机")

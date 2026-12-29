@@ -27,7 +27,7 @@ private actor MetadataReader: SmartCardConnection {
 
     func card() async throws -> PIVCard {
         let session = try await PIVSession.makeSession(connection: self)
-        let identity = CardIdentity(pairing: PairedDevice(serial: 5, certificate: "test"), reader: "test")
+        let identity = CardIdentity(pairing: PairedDevice(serial: 5, certificate: "test"), reader: "test", deviceType: nil)
         return PIVCard(session: session, identity: identity)
     }
 

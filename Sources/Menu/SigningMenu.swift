@@ -6,9 +6,11 @@ extension ServiceStatus {
         state == "ready" && pinAuthorization == .authorized ? "key.fill" : "key"
     }
 
-    var deviceTitle: String {
-        guard let serial, serial != 0 else { return "YubiKey" }
-        return "YubiKey …\(String(serial).suffix(4))"
+    var deviceTitle: String { deviceType ?? "YubiKey" }
+
+    var deviceSerialLine: String? {
+        guard let serial, serial != 0 else { return nil }
+        return "Serial Number: \(serial)"
     }
 
     private var pending: String? {
