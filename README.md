@@ -239,6 +239,14 @@ SwiftPM 按 `Package.resolved` 下载依赖。测试使用模拟读卡器、临�
 
 设备信任证书来自 [Yubico Secure Domain](https://developers.yubico.com/Secure_Domain/Introduction.html)。
 
+### 发布与复测
+
+将版本提交合入并推送到 `main` 后，推送对应的 `v主版本.次版本.修订号` 标签。GitHub Actions 的 **Release DMG** 会核对标签、运行测试、打包并发布。要提前验证，可在该工作流的 **Run workflow** 中选择 `main` 和运行机。手动运行只测试和打包，不创建 Release。
+
+如果云端迟迟无法分配 macOS 运行机，可在已登录 GitHub CLI（`gh`）的 Apple 芯片 Mac 上运行 `./Packaging/release-local.sh v0.5.4`，将示例标签换成目标版本。脚本核对本地和远程标签、主干及原发布任务的构建号，在临时目录中测试、打包并输出 DMG 路径和 SHA-256。
+
+需要从本机正式发布时，先确认原发布任务已结束或已取消，再加上 `--publish` 运行。脚本会重新测试和打包，拒绝覆盖已有版本。
+
 ## 许可证
 
 项目代码采用 [MIT 许可证](LICENSE)。应用链接的 YubiKit 和 SwiftLog 使用各自的 Apache 2.0 许可证。打包脚本将相应许可证和通知放在应用的 `Contents/Resources/Licenses/` 目录。
