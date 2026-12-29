@@ -52,6 +52,31 @@ final class HistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryHeaderStaysAtTopWhileWaitingForHostResize() throws {
+        _ = NSApplication.shared
+        let model = SigningModel()
+        let status = ServiceStatus("ready", message: "", login: LoginStatus())
+        model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        for width: CGFloat in [346, 420] {
+            let page = PanelPageView(model: model, page: .sshHistory, detached: width == 420, width: width, navigation: nil)
+            let host = NSHostingView(rootView: page)
+            host.sizingOptions = [.intrinsicContentSize]
+            let height = host.fittingSize.height
+            func headerOffset(at height: CGFloat) -> CGFloat {
+                host.setFrameSize(NSSize(width: width, height: height))
+                host.layoutSubtreeIfNeeded()
+                return host.firstBaselineOffsetFromTop
+            }
+
+            // During expansion or collapse the host still has the previous height.
+            let baseline = headerOffset(at: height)
+            XCTAssertGreaterThan(baseline, 0)
+            XCTAssertEqual(headerOffset(at: height - 48), baseline, accuracy: 0.5)
+            XCTAssertEqual(headerOffset(at: height + 48), baseline, accuracy: 0.5)
+        }
+    }
+
+    @MainActor
     func testGitHistoryUsesRecordedItemsForFirstMeasurement() throws {
         _ = NSApplication.shared
         for width: CGFloat in [318, 384] {

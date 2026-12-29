@@ -38,6 +38,8 @@ struct PanelPageView: View {
             // Resizing an AppKit window during a SwiftUI layout pass is reentrant.
             DispatchQueue.main.async { [weak navigation] in navigation?.updateHeight(height, for: page) }
         }
+        // Keep the header in place until AppKit applies the measured height.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
     }
 
     private var header: some View {
