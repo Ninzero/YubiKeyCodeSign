@@ -47,6 +47,30 @@ final class HistoryTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testGitHistoryUsesRecordedItemsForFirstMeasurement() throws {
+        _ = NSApplication.shared
+        for width: CGFloat in [318, 384] {
+            let directory = try TestDirectory()
+            func initialHeight() -> CGFloat {
+                let page = VStack { GitHistoryView(directory: directory.url) }
+                    .frame(width: width).fixedSize(horizontal: false, vertical: true)
+                let host = NSHostingView(rootView: page)
+                host.sizingOptions = [.intrinsicContentSize]
+                return host.fittingSize.height
+            }
+
+            let empty = initialHeight()
+            for _ in 0..<3 { SigningHistory.record(.signed, requested: nil, active: nil, in: directory.url) }
+            let few = initialHeight()
+            for _ in 3..<20 { SigningHistory.record(.signed, requested: nil, active: nil, in: directory.url) }
+            let full = initialHeight()
+            XCTAssertLessThan(empty, few)
+            XCTAssertLessThan(few, full)
+            XCTAssertGreaterThan(full, 256)
+        }
+    }
+
     func testGitSummaryKeepsDiagnosticsOutOfSuccessfulRows() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }

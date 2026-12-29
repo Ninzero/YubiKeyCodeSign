@@ -72,24 +72,37 @@ struct HistoryItem: Hashable {
 }
 
 struct GitHistoryView: View {
-    typealias Items = State<[HistoryItem]>
-    @Items private var items: [HistoryItem] = []
+    private final class History: ObservableObject {
+        private let directory: URL
+        @Published private(set) var items: [HistoryItem] = []
+
+        init(directory: URL) {
+            self.directory = directory
+            refresh()
+        }
+
+        func refresh() {
+            items = SigningHistory.recent(in: directory).reversed().map(HistoryItem.init(git:))
+        }
+    }
+
+    @StateObject private var history: History
+
+    init(directory: URL = SigningHistory.runtime) {
+        // The panel measures fittingSize before onAppear to set the transition's target height.
+        _history = StateObject(wrappedValue: History(directory: directory))
+    }
 
     var body: some View {
-        HistoryList(items: items)
-            .onAppear(perform: refresh)
+        HistoryList(items: history.items)
         HStack {
             Text("最多保留 20 条记录").foregroundStyle(.secondary)
             Spacer()
-            Button(action: refresh) { Label("刷新", systemImage: "arrow.clockwise") }
+            Button(action: history.refresh) { Label("刷新", systemImage: "arrow.clockwise") }
                 .buttonStyle(.borderless)
         }
         .font(.callout)
         .padding(.horizontal, 3)
-    }
-
-    private func refresh() {
-        items = SigningHistory.recent(in: SigningHistory.runtime).reversed().map(HistoryItem.init(git:))
     }
 }
 
@@ -199,11 +212,11 @@ private struct HistoryRow: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 9)
             }
-            .buttonStyle(PanelRowStyle())
             .modifier(RowFocus(navigates: true))
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded { details }
         }
+        .buttonStyle(PanelRowStyle(highlightsOnHover: false))
         .background(Color.primary.opacity(expanded ? 0.04 : 0))
     }
 
@@ -225,11 +238,10 @@ private struct HistoryRow: View {
                         }
                         Text(verbatim: fingerprint.value)
                             .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1).minimumScaleFactor(0.78)
+                            .lineLimit(1).truncationMode(.middle)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(PanelRowStyle())
                 .modifier(RowFocus(navigates: true))
                 .help("点击复制完整指纹")
                 .accessibilityLabel("复制" + fingerprint.label)

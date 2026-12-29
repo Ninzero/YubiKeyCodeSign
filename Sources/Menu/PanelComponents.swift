@@ -74,6 +74,7 @@ struct RowFocus: ViewModifier {
 }
 
 struct PanelRowStyle: ButtonStyle {
+    var highlightsOnHover = true
     typealias Hover = State<Bool>
     @Hover private var hovering = false
     @Environment(\.isEnabled) private var enabled
@@ -83,7 +84,7 @@ struct PanelRowStyle: ButtonStyle {
             .contentShape(Rectangle())
             .background(Color.primary.opacity(!enabled ? 0 : configuration.isPressed ? 0.13 : hovering ? 0.07 : 0))
             .opacity(enabled ? 1 : 0.5)
-            .onHover { hovering = $0 }
+            .onHover { hovering = highlightsOnHover && $0 }
     }
 }
 
