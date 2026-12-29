@@ -91,7 +91,7 @@ package struct GitSigningConfiguration {
     private var legacyProfile: URL { support.appendingPathComponent("git-session.config") }
     private var receipt: URL { support.appendingPathComponent("git-include.json") }
 
-    package init(runtime: URL = SigningHistory.runtime,
+    package init(runtime: URL = SigningHistory.current.runtime,
                  environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.runtime = runtime
         self.environment = environment

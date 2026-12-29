@@ -73,24 +73,24 @@ struct HistoryItem: Hashable {
 
 struct GitHistoryView: View {
     private final class History: ObservableObject {
-        private let directory: URL
+        private let store: SigningHistory
         @Published private(set) var items: [HistoryItem] = []
 
-        init(directory: URL) {
-            self.directory = directory
+        init(store: SigningHistory) {
+            self.store = store
             refresh()
         }
 
         func refresh() {
-            items = SigningHistory.recent(in: directory).reversed().map(HistoryItem.init(git:))
+            items = store.recent().reversed().map(HistoryItem.init(git:))
         }
     }
 
     @StateObject private var history: History
 
-    init(directory: URL = SigningHistory.runtime) {
+    init(store: SigningHistory = .current) {
         // The panel measures fittingSize before onAppear to set the transition's target height.
-        _history = StateObject(wrappedValue: History(directory: directory))
+        _history = StateObject(wrappedValue: History(store: store))
     }
 
     var body: some View {

@@ -24,9 +24,9 @@ struct PanelPageView: View {
             case .hosts: hosts
             case .gitHistory: GitHistoryView()
             case .sshHistory:
-                let events = model.sshSettings.enabled ? model.sshStatus?.recent ?? [] : []
+                let events = model.sshStatus?.recent ?? SigningHistory.current.recentLogins()
                 HistoryList(items: events.map(HistoryItem.init(login:)))
-                Text("本次最多保留 20 条，登录结果由服务器决定。")
+                Text("最多保留 20 条记录，登录结果由服务器决定。")
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 3)
             case .settings: settingsPage
             }

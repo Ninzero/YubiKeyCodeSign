@@ -11,7 +11,7 @@ enum ServiceMain {
         umask(0o077)
         let args = CommandLine.arguments
         if args.dropFirst().first == "--login-ready" {
-            guard args.count == 4, LoginAgent.ready(in: SigningHistory.runtime, fingerprint: args[2], route: args[3]) else {
+            guard args.count == 4, LoginAgent.ready(in: SigningHistory.current.runtime, fingerprint: args[2], route: args[3]) else {
                 exit(1)
             }
             return

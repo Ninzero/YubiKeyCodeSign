@@ -9,6 +9,7 @@ final class GitSandbox {
     let global: URL
     let helper: URL
     let bridge: URL
+    var history: SigningHistory { SigningHistory(home: root, runtime: runtime) }
     var support: URL { root.appendingPathComponent("Library/Application Support/YubiKeyCodeSign") }
     var legacyProfile: URL { support.appendingPathComponent("git-session.config") }
     let runtime: URL
@@ -238,7 +239,7 @@ final class GitConfigurationTests: XCTestCase {
         let oid = try box.git(ssh + commit)
         XCTAssertTrue(try box.git(["cat-file", "-p", oid]).contains("BEGIN SSH SIGNATURE"))
         try box.git(["verify-commit", oid])
-        XCTAssertEqual(SigningHistory.recent(in: box.runtime).last?.reason, .signed)
+        XCTAssertEqual(box.history.recent().last?.reason, .signed)
         XCTAssertFalse(fm.fileExists(atPath: calls.path))
 
         try box.git(["config", "--global", "user.signingkey", "PGP-B"])

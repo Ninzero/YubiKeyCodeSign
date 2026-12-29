@@ -107,7 +107,7 @@ final class SSHAlgorithmTests: XCTestCase {
             await server.stop()
             try git(["verify-commit", commit])
             try git(["verify-tag", tag])
-            XCTAssertEqual(SigningHistory.recent(in: box.runtime).map(\.reason), Array(repeating: .signed, count: 2 * (index + 1)))
+            XCTAssertEqual(box.history.recent().map(\.reason), Array(repeating: .signed, count: 2 * (index + 1)))
         }
         try box.withdraw()
     }

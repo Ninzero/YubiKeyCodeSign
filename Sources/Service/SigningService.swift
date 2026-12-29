@@ -49,6 +49,7 @@ final class SigningService {
     private let login: LoginAgent
     private var loginSettings = LoginSettings()
     private var loginStatus = LoginStatus()
+    private var loginHistory: LoginHistory
     private var loginAccess = LoginHostAccess()
     private var loginHostText = ""
     private var previousLoginKey: Data?
@@ -66,13 +67,13 @@ final class SigningService {
         self.trust = trust
         self.executable = executable
         self.gitEnabled = gitEnabled
-        runtime = SigningHistory.runtime
-        pairFile = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/YubiKeyCodeSign/paired-device.json")
+        runtime = SigningHistory.current.runtime
+        pairFile = SigningHistory.current.directory.appendingPathComponent("paired-device.json")
         pair = Pairing.load(from: pairFile)
         guard let fd = try git.acquireServiceLock() else { throw ServiceError("另一个 YubiKeyCodeSign 实例正在运行。") }
         instanceLock = fd
         login = LoginAgent(runtime: runtime)
+        loginHistory = LoginHistory(store: .current)
         unlink(runtime.appendingPathComponent("agent.sock").path)
         unlink(runtime.appendingPathComponent("active.pub").path)
         updateGit()
@@ -118,6 +119,7 @@ final class SigningService {
     private var currentLoginStatus: LoginStatus? {
         guard loginSession.status?.pairedKey != nil else { return nil }
         var status = loginStatus
+        status.recent = loginHistory.recent
         let unlocked = USBMonitor.consoleUnlocked
         if let session = editSession(consoleUnlocked: unlocked) {
             status.editor = LoginHostEdit(session: session, text: loginHostText)
@@ -672,7 +674,7 @@ final class SigningService {
             return (try? self.requireAttachment(expected, signing: access)) != nil
         }, probeRejected: { [weak self] host in
             guard let self, access === self.loginSession, !Task.isCancelled else { return }
-            self.loginStatus.record(.fallback, target: host)
+            self.loginHistory.record(.fallback, target: host)
             self.updateStatus()
         }, sign: { [weak self] request in
             guard let self else { return SSHAgentProtocol.failure }
@@ -680,7 +682,7 @@ final class SigningService {
             let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(remote),
                                          token: expected, access: access)
             if access === self.loginSession {
-                self.loginStatus.record(result == SSHAgentProtocol.failure ? .failed : .signed, target: remote)
+                self.loginHistory.record(result == SSHAgentProtocol.failure ? .failed : .signed, target: remote)
                 self.updateStatus()
             }
             return result

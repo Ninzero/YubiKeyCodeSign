@@ -205,7 +205,7 @@ extension PanelPageView {
                             model.send(.refreshKey, purpose: purpose)
                         }
                         .disabled(!enabled || slot == nil || slot == .paused || slot == .checking)
-                        .help(purpose == .git ? "重新读取签名密钥" : "重新读取登录密钥，并清空本次 SSH 签名记录")
+                        .help(purpose == .git ? "重新读取签名密钥" : "重新读取登录密钥")
                     }
                     .controlSize(.small)
                 } else {

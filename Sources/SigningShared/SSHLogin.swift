@@ -53,12 +53,7 @@ package struct LoginStatus: Codable, Equatable, Sendable {
     package var needsConfigUpdate = false
     package var savingHosts = false
     package var hostSaveError: String?
-    package private(set) var recent: [LoginEvent] = []
-
-    package mutating func record(_ outcome: SigningOutcome, target: String, at time: Date = Date()) {
-        recent.insert(LoginEvent(time: time, outcome: outcome, target: target), at: 0)
-        recent = Array(recent.prefix(20))
-    }
+    package var recent: [LoginEvent] = []
 
     package init() {}
 }

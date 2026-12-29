@@ -198,13 +198,14 @@ package enum GitSigner {
         }
     }
 
-    package static func run(_ args: [String], runtime: URL) throws {
+    package static func run(_ args: [String], history: SigningHistory) throws {
+        let runtime = history.runtime
         guard ProcessInfo.processInfo.environment["YKSIGN_SSH_HANDOFF"] == nil else {
             throw ServiceError("原 SSH 签名程序再次调用了 git-ssh-sign，请检查 gpg.ssh.program。")
         }
         if args == ["--diagnose"] { diagnose(runtime: runtime); return }
         if args == ["--recent"] {
-            let recent = SigningHistory.recent(in: runtime)
+            let recent = history.recent()
             print(recent.isEmpty ? "暂无可读取的签名记录" : recent.reversed().map(\.description).joined(separator: "\n"))
             return
         }
@@ -215,18 +216,18 @@ package enum GitSigner {
         }
         let signing = args.firstIndex(of: "-Y").flatMap { args.dropFirst($0 + 1).first } == "sign"
         if signing, try config.recoverIfAbandoned() {
-            SigningHistory.record(.retryOriginal, requested: nil, active: nil, in: runtime)
+            history.record(.retryOriginal, requested: nil, active: nil)
             throw ServiceError("已撤下上次中断的 Git 签名配置，请重新执行本次 Git 操作。")
         }
         guard let request = Request(args) else {
             if signing {
-                SigningHistory.record(.unsupportedRequest, requested: nil, active: nil, in: runtime)
+                history.record(.unsupportedRequest, requested: nil, active: nil)
             }
             try SSHFallback().run(args)
         }
         let route = HardwareRoute(requested: SSHKey.fromFile(request.key), runtime: runtime)
         func record(_ reason: SigningReason) {
-            SigningHistory.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint, in: runtime)
+            history.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint)
         }
         func useFallback(_ reason: SigningReason) throws -> Never {
             record(reason)

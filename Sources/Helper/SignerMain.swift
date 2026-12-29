@@ -7,7 +7,7 @@ import Foundation
 struct SignerMain {
     static func main() {
         do {
-            try GitSigner.run(Array(CommandLine.arguments.dropFirst()), runtime: SigningHistory.runtime)
+            try GitSigner.run(Array(CommandLine.arguments.dropFirst()), history: .current)
         } catch {
             FileHandle.standardError.write(Data("Git 签名失败：\(error.localizedDescription)\n".utf8))
             exit(1)

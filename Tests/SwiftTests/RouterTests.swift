@@ -34,10 +34,15 @@ func runCommand(_ program: String, _ arguments: [String], in directory: URL, env
 
 final class TestDirectory {
     let url = URL(fileURLWithPath: "/private/tmp/yks-" + UUID().uuidString, isDirectory: true)
-    private var agents: [Process] = []
+    private var agents: [(Process, DispatchSemaphore)] = []
     init() throws { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
     deinit {
-        for agent in agents where agent.isRunning { agent.terminate(); agent.waitUntilExit() }
+        // Async tests may tear down on a different thread from Process.run().
+        // waitUntilExit can stall there after the child has already exited.
+        for (agent, stopped) in agents where agent.isRunning {
+            agent.terminate()
+            _ = stopped.wait(timeout: .now() + 2)
+        }
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -47,8 +52,10 @@ final class TestDirectory {
         process.arguments = ["-D", "-a", socket.path]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let stopped = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in stopped.signal() }
         try process.run()
-        agents.append(process)
+        agents.append((process, stopped))
         for _ in 0..<100 {
             if FileManager.default.fileExists(atPath: socket.path) { return ["SSH_AUTH_SOCK": socket.path] }
             guard process.isRunning else { break }
@@ -64,6 +71,7 @@ final class RouterTests: XCTestCase {
         defer { withExtendedLifetime(directory) {} }
         let root = directory.url, fm = FileManager.default
         let hardware = root.appendingPathComponent("hardware")
+        let store = SigningHistory(home: root, runtime: hardware)
         try fm.createDirectory(at: hardware, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let primary = try directory.agent(hardware.appendingPathComponent("agent.sock"))
         let secondary = try directory.agent(root.appendingPathComponent("secondary.sock"))
@@ -107,13 +115,13 @@ final class RouterTests: XCTestCase {
         }
         let calls = root.appendingPathComponent("fallback.calls")
         XCTAssertFalse(fm.fileExists(atPath: calls.path))
-        XCTAssertTrue(SigningHistory.recent(in: hardware).isEmpty)
+        XCTAssertTrue(store.recent().isEmpty)
         let message = Data([0, 1, 13]) + Data("signature payload".utf8)
         let payload = root.appendingPathComponent("payload"), signature = root.appendingPathComponent("payload.sig")
         try message.write(to: payload)
         func sign(_ path: URL) -> [String] { ["-Y", "sign", "-n", "git", "-f", path.path, "-U"] }
         func verify() throws { _ = try router(["-Y", "verify", "-n", "git", "-f", allowed.path, "-I", "owner", "-s", signature.path], input: message) }
-        func lastReason() -> SigningReason? { SigningHistory.recent(in: hardware).last?.reason }
+        func lastReason() -> SigningReason? { store.recent().last?.reason }
         _ = try router(sign(key) + [payload.path])
         try verify()
         XCTAssertEqual(lastReason(), .signed)
@@ -151,7 +159,8 @@ final class RouterTests: XCTestCase {
         XCTAssertEqual(lastReason(), .agentUnreachable)
         let handoffs = try String(contentsOf: calls, encoding: .utf8).components(separatedBy: .newlines).filter { !$0.isEmpty }
         XCTAssertEqual(handoffs, Array(repeating: secondary["SSH_AUTH_SOCK"]!, count: 4))
-        let history = try String(contentsOf: hardware.appendingPathComponent("routes.json"), encoding: .utf8)
+        XCTAssertFalse(fm.fileExists(atPath: hardware.appendingPathComponent("routes.json").path))
+        let history = try String(contentsOf: store.directory.appendingPathComponent("git-history.json"), encoding: .utf8)
         XCTAssertFalse(history.contains(root.path))
         XCTAssertFalse(history.contains(pub.split(separator: " ")[1]))
     }
@@ -160,6 +169,7 @@ final class RouterTests: XCTestCase {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }
         let root = directory.url
+        let store = SigningHistory(home: root, runtime: root)
         let socket = root.appendingPathComponent("agent.sock")
         let secondary = try directory.agent(root.appendingPathComponent("secondary.sock"))
         let key = root.appendingPathComponent("active")
@@ -194,7 +204,7 @@ final class RouterTests: XCTestCase {
         await refusing.stop()
         let count = await attempts.count
         XCTAssertEqual(count, 1)
-        XCTAssertEqual(SigningHistory.recent(in: root).last?.reason, .hardwareFailed)
+        XCTAssertEqual(store.recent().last?.reason, .hardwareFailed)
         XCTAssertFalse(FileManager.default.fileExists(atPath: calls.path))
 
         // A stalled identity probe alone can hand off the untouched input.
@@ -208,7 +218,7 @@ final class RouterTests: XCTestCase {
         do { signature = try sign() } catch { await stalled.stop(); throw error }
         await stalled.stop()
         XCTAssertLessThan(start.duration(to: .now), .seconds(3))
-        XCTAssertEqual(SigningHistory.recent(in: root).last?.reason, .agentUnreachable)
+        XCTAssertEqual(store.recent().last?.reason, .agentUnreachable)
         XCTAssertEqual(try String(contentsOf: calls, encoding: .utf8), secondary["SSH_AUTH_SOCK"]! + "\n")
         let sig = root.appendingPathComponent("signature"), allowed = root.appendingPathComponent("allowed")
         try signature.write(to: sig)
@@ -220,14 +230,15 @@ final class RouterTests: XCTestCase {
     func testConcurrentHistoryIsPrivateAndBounded() async throws {
         let directory = try TestDirectory()
         let root = directory.url
+        let store = SigningHistory(home: root, runtime: root)
         for count in [12, 20] {
             await withTaskGroup(of: Void.self) { group in
-                for _ in 0..<12 { group.addTask { SigningHistory.record(.noSession, requested: nil, active: nil, in: root) } }
+                for _ in 0..<12 { group.addTask { store.record(.noSession, requested: nil, active: nil) } }
             }
-            let events = SigningHistory.recent(in: root)
+            let events = store.recent()
             XCTAssertEqual(events.count, count)
             XCTAssertTrue(events.allSatisfy { $0.reason == .noSession })
-            let attributes = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("routes.json").path)
+            let attributes = try FileManager.default.attributesOfItem(atPath: store.directory.appendingPathComponent("git-history.json").path)
             XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
         }
         withExtendedLifetime(directory) {}

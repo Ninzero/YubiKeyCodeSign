@@ -17,9 +17,11 @@ struct RouterEntry {
             execv("/usr/bin/ssh-keygen", CommandLine.unsafeArgv)
             exit(1)
         }
-        guard let runtime = ProcessInfo.processInfo.environment["ROUTER_TEST_RUNTIME"] else { exit(2) }
+        let env = ProcessInfo.processInfo.environment
+        guard let runtime = env["ROUTER_TEST_RUNTIME"], let home = env["HOME"] else { exit(2) }
         do {
-            try GitSigner.run(Array(CommandLine.arguments.dropFirst()), runtime: URL(fileURLWithPath: runtime, isDirectory: true))
+            try GitSigner.run(Array(CommandLine.arguments.dropFirst()),
+                              history: .init(home: URL(fileURLWithPath: home), runtime: URL(fileURLWithPath: runtime)))
         } catch {
             FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
             exit(1)

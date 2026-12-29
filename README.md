@@ -122,7 +122,7 @@ ssh -G -T github.com | grep -E '^(hostname|port|identityagent|identityfile|ident
 - 服务只为通过白名单探测的系统 `/usr/bin/ssh` 进程开放一次对应主机的 agent 连接。它通过本地 socket 获取进程身份，核对发起探测的 SSH 进程和实际访问 agent 的进程。探测授权在 60 秒后失效。直接连接 socket 或在其他进程中复用探测结果无法请求签名。其他 SSH 实现或无法确认进程身份时沿用原配置。
 - 域名白名单决定哪些 SSH 别名使用已绑定的登录密钥。[服务器身份校验](https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking) 由 OpenSSH 和原有的 `known_hosts` 负责。应用不再固定服务器指纹。别名可以通过 `HostName` 等选项指向其他目的地，拥有本机账户权限的进程也能使用自己的 SSH 配置。请保护 SSH 配置及其信任设置。
 - “锁屏时仍允许登录”只控制本应用，不控制 1Password 的授权行为。
-- “SSH 登录 → 查看签名记录”仅在内存中保留本次最近 20 条记录，重新检查登录密钥或结束授权时清空。签名记录显示远程用户名和 SSH 别名。签名成功后，服务器仍需决定是否准许登录。
+- “SSH 登录 → 查看签名记录”显示最近 20 条记录，包括签名时间、结果、远程用户名和 SSH 别名。重新检查登录密钥或结束授权后仍可查看。签名成功后，服务器仍需决定是否准许登录。
 - “未接管”表示登录服务收到并拒绝了该别名的预检。此时只知道主机别名，后续由 OpenSSH 按原配置处理。预检也可能来自配置查询。未登记的主机、服务已停止等没有向登录服务发出请求的情况不产生记录。
 
 ## Git 配置如何接管和恢复
@@ -182,7 +182,11 @@ helper=/Applications/YubiKeyCodeSign.app/Contents/MacOS/git-ssh-sign
 
 `--diagnose` 只读检查 Git 的设置、公钥和签名 socket，不发起签名。它显示的是预检结果，实际签名时仍要核对钥匙和授权。动态选钥时，需等 Git 发出实际请求才能确定使用的公钥。
 
-`--recent` 与面板中的“Git 签名 → 查看签名记录”显示当前用户最近 20 条 Helper 记录，最新在上。转交记录表示 Helper 已选择原 SSH 程序。接管撤下后直接走原程序的提交，不经过 Helper。记录保存在当前用户的私有临时目录中。执行环境限制写入时，可用 `YKSIGN_TRACE=1` 在直接调用 Helper 时查看标准错误输出。
+`--recent` 与面板中的“Git 签名 → 查看签名记录”显示当前用户最近 20 条 Helper 记录，最新在上。转交记录表示 Helper 已选择原 SSH 程序。接管撤下后直接走原程序的提交，不经过 Helper。执行环境限制写入时，可用 `YKSIGN_TRACE=1` 在直接调用 Helper 时查看标准错误输出。
+
+Git 和 SSH 签名记录分别保存在 `~/Library/Application Support/YubiKeyCodeSign/` 下的 `git-history.json` 和 `ssh-history.json`，各保留最近 20 条。目录权限为 `0700`，记录文件权限为 `0600`。关闭接管、拔出钥匙或退出应用后，记录仍会保留。更新或重新安装时请保留这个目录。
+
+新版应用启动、Helper 记录 Git 签名或查看 Git 记录时，会自动合并旧版临时目录中的 `routes.json`，成功写入后才移除旧文件。旧版 SSH 记录只在内存中，无法从磁盘恢复。
 
 Git 和 SSH 面板按日期分组，时间跟随 macOS 的 12 或 24 小时制。24 小时制的小时数始终显示两位。点开记录可查看完整时间和详情。Git 请求的公钥与 YubiKey 公钥相同时只显示一份指纹，不同时分别显示。点击任一指纹即可复制完整内容。
 

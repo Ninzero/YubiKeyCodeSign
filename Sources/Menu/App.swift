@@ -47,6 +47,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        DispatchQueue.global(qos: .utility).async { SigningHistory.current.migrateGit() }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.behavior = .terminationOnRemoval
         item.button?.target = self

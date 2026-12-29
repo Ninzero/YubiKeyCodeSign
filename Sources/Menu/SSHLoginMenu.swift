@@ -76,7 +76,6 @@ extension PanelPageView {
                     .disabled(!model.canEditSSHHosts)
                 Divider()
                 row("查看签名记录", icon: "clock") { navigation?.push(.sshHistory) }
-                    .disabled(!settings.enabled || model.sshStatus == nil)
             }
             section { keyRow(.login) }
         }

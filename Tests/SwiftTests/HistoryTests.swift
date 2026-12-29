@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SigningShared
 import SwiftUI
 import XCTest
@@ -21,10 +22,13 @@ final class HistoryTests: XCTestCase {
     }
 
     @MainActor
-    func testHistoryFitsPopoverAndDetachedWindowInBothHourCycles() {
+    func testHistoryFitsPopoverAndDetachedWindowInBothHourCycles() throws {
         _ = NSApplication.shared
         let time = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 10, minute: 55))!
-        var login = LoginStatus()
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        var login = LoginHistory(store: store)
         for index in 0..<20 {
             login.record(.failed, target: "deploy@build-server.internal.example.com", at: time.addingTimeInterval(Double(index)))
         }
@@ -52,8 +56,10 @@ final class HistoryTests: XCTestCase {
         _ = NSApplication.shared
         for width: CGFloat in [318, 384] {
             let directory = try TestDirectory()
+            let store = SigningHistory(home: directory.url, runtime: directory.url)
+            defer { withExtendedLifetime(directory) {} }
             func initialHeight() -> CGFloat {
-                let page = VStack { GitHistoryView(directory: directory.url) }
+                let page = VStack { GitHistoryView(store: store) }
                     .frame(width: width).fixedSize(horizontal: false, vertical: true)
                 let host = NSHostingView(rootView: page)
                 host.sizingOptions = [.intrinsicContentSize]
@@ -61,9 +67,9 @@ final class HistoryTests: XCTestCase {
             }
 
             let empty = initialHeight()
-            for _ in 0..<3 { SigningHistory.record(.signed, requested: nil, active: nil, in: directory.url) }
+            for _ in 0..<3 { store.record(.signed, requested: nil, active: nil) }
             let few = initialHeight()
-            for _ in 3..<20 { SigningHistory.record(.signed, requested: nil, active: nil, in: directory.url) }
+            for _ in 3..<20 { store.record(.signed, requested: nil, active: nil) }
             let full = initialHeight()
             XCTAssertLessThan(empty, few)
             XCTAssertLessThan(few, full)
@@ -74,12 +80,13 @@ final class HistoryTests: XCTestCase {
     func testGitSummaryKeepsDiagnosticsOutOfSuccessfulRows() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
         let first = LoginSettings.fingerprint(Data([1]))
         let second = LoginSettings.fingerprint(Data([2]))
-        SigningHistory.record(.signed, requested: first, active: first, in: directory.url)
-        SigningHistory.record(.keyMismatch, requested: second, active: first, in: directory.url)
-        SigningHistory.record(.hardwareFailed, requested: first, active: first, in: directory.url)
-        let events = SigningHistory.recent(in: directory.url)
+        store.record(.signed, requested: first, active: first)
+        store.record(.keyMismatch, requested: second, active: first)
+        store.record(.hardwareFailed, requested: first, active: first)
+        let events = store.recent()
         let items = events.reversed().map(HistoryItem.init(git:))
         XCTAssertEqual(items.map(\.outcome), [.failed, .fallback, .signed])
         let signed = try XCTUnwrap(items.last)
@@ -102,19 +109,115 @@ final class HistoryTests: XCTestCase {
     func testGitPartialFingerprintsAndFailedFallback() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
         let key = LoginSettings.fingerprint(Data([3]))
-        SigningHistory.record(.noSession, requested: key, active: nil, in: directory.url)
-        SigningHistory.record(.unreadableKey, requested: nil, active: key, in: directory.url)
-        SigningHistory.record(.fallbackUnavailable, requested: nil, active: nil, in: directory.url)
-        let items = SigningHistory.recent(in: directory.url).map(HistoryItem.init(git:))
+        store.record(.noSession, requested: key, active: nil)
+        store.record(.unreadableKey, requested: nil, active: key)
+        store.record(.fallbackUnavailable, requested: nil, active: nil)
+        let items = store.recent().map(HistoryItem.init(git:))
         XCTAssertEqual(items.map(\.outcome), [.fallback, .fallback, .failed])
         XCTAssertEqual(items.compactMap { $0.fingerprints.first?.label }, ["Git 请求的公钥指纹", "YubiKey 公钥指纹"])
         XCTAssertTrue(items.allSatisfy { $0.reason != nil })
         XCTAssertTrue(items.last?.fingerprints.isEmpty == true)
     }
 
-    func testSSHResultsRoundTripWithRawDatesAndSessionLimit() throws {
-        var login = LoginStatus()
+    func testGitMigrationMergesOverlappingVersionsAndKeepsLatestTwenty() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        let old = directory.url.appendingPathComponent("routes.json")
+        let file = store.directory.appendingPathComponent("git-history.json")
+        let events = (0..<25).map { index in
+            #"{"time":\#(index).5,"reason":"keyMismatch","requested":"git","active":"piv"}"#
+        }
+        func snapshot(_ range: Range<Int>) -> Data {
+            Data(("[" + events[range].joined(separator: ",") + "]").utf8)
+        }
+        try snapshot(0..<12).write(to: old)
+        store.migrateGit()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        let first = try JSONDecoder().decode([SigningEvent].self, from: Data(contentsOf: file))
+        XCTAssertEqual(first, try JSONDecoder().decode([SigningEvent].self, from: snapshot(0..<12)))
+
+        // A still-running old version appended to its earlier snapshot.
+        try snapshot(5..<25).write(to: old)
+        let expected = try JSONDecoder().decode([SigningEvent].self, from: snapshot(5..<25))
+        XCTAssertEqual(store.recent(), expected)
+        try snapshot(0..<12).write(to: old)
+        XCTAssertEqual(store.recent(), expected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(store.recent(), expected)
+    }
+
+    func testFirstGitWriteMigratesAndPreservesLegacyWhenDestinationUnavailable() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        let old = directory.url.appendingPathComponent("routes.json")
+        let snapshot = Data(#"[{"time":123.5,"reason":"noSession"}]"#.utf8)
+        try snapshot.write(to: old)
+        let fm = FileManager.default
+        try fm.createDirectory(at: store.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = store.directory.appendingPathComponent("git-history.json")
+        let unknown = Data("unsupported format".utf8)
+        try unknown.write(to: file)
+        store.migrateGit()
+        XCTAssertEqual(try Data(contentsOf: old), snapshot)
+        XCTAssertEqual(try Data(contentsOf: file), unknown)
+        try fm.removeItem(at: file)
+        store.record(.signed, requested: nil, active: nil)
+        XCTAssertFalse(fm.fileExists(atPath: old.path))
+        XCTAssertEqual(store.recent().map(\.reason), [.noSession, .signed])
+    }
+
+    func testRecentShowsBothFilesWhileOldHelperIsWritingThenRetriesMigration() throws {
+        let box = try GitSandbox()
+        let old = box.runtime.appendingPathComponent("routes.json")
+        try Data(#"[{"time":1,"reason":"noSession"}]"#.utf8).write(to: old)
+        let fd = open(box.runtime.appendingPathComponent("routes.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        box.history.record(.signed, requested: nil, active: nil)
+        XCTAssertEqual(box.history.recent().map(\.reason), [.noSession, .signed])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+
+        let output = try runCommand(box.helper.path, ["--recent"], in: box.root, env: box.env)
+        let lines = String(decoding: output, as: UTF8.self).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines.first?.contains(SigningReason.signed.action) == true)
+        XCTAssertTrue(lines.last?.contains(SigningReason.noSession.explanation) == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(box.history.recent().map(\.reason), [.noSession, .signed])
+    }
+
+    func testHistoryRejectsSymlinksAndSharedDirectories() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        let fm = FileManager.default
+        let old = directory.url.appendingPathComponent("routes.json")
+        let other = directory.url.appendingPathComponent("other.json")
+        try Data(#"[{"time":1,"reason":"signed"}]"#.utf8).write(to: other)
+        try fm.createSymbolicLink(at: old, withDestinationURL: other)
+        XCTAssertTrue(store.recent().isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: old.path))
+        try fm.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.directory.path)
+        store.record(.signed, requested: nil, active: nil)
+        var login = LoginHistory(store: store)
+        login.record(.failed, target: "user@example")
+        XCTAssertEqual(login.recent.count, 1)
+        XCTAssertTrue(store.recentLogins().isEmpty)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: store.directory.path).isEmpty)
+    }
+
+    func testSSHHistorySurvivesNewSessionAndRestartWithRawDatesAndLimit() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        var login = LoginHistory(store: store)
         let start = Date(timeIntervalSinceReferenceDate: 123.5)
         let target = "user@long-name.example.com"
         for index in 0..<19 {
@@ -122,7 +225,10 @@ final class HistoryTests: XCTestCase {
         }
         login.record(.failed, target: target, at: start.addingTimeInterval(19))
         login.record(.fallback, target: "build-box", at: start.addingTimeInterval(20))
-        let sent = ServiceStatus("ready", message: "", login: login)
+        var status = LoginStatus()
+        status.recent = LoginHistory(store: store).recent
+        XCTAssertEqual(status.recent, login.recent)
+        let sent = ServiceStatus("ready", message: "", login: status)
         let received = try JSONDecoder().decode(ServiceStatus.self, from: JSONEncoder().encode(sent))
         let items = try XCTUnwrap(received.login).recent.map(HistoryItem.init(login:))
         XCTAssertEqual(items.count, 20)
@@ -132,6 +238,12 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(items.prefix(3).map(\.status), ["未接管", "签名失败", "已签名"])
         XCTAssertEqual(items.compactMap(\.reason), ["预检未通过，沿用原 SSH 配置"])
         XCTAssertTrue(items.allSatisfy { $0.fingerprints.isEmpty })
-        XCTAssertTrue(LoginStatus().recent.isEmpty)
+        let path = store.directory.appendingPathComponent("ssh-history.json").path
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        XCTAssertTrue(SigningHistory.isPrivateDirectory(store.directory))
+        store.record(.signed, requested: nil, active: nil)
+        XCTAssertEqual(store.recentLogins(), login.recent)
+        XCTAssertEqual(store.recent().map(\.reason), [.signed])
     }
 }
