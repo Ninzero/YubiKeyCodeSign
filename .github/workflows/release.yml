@@ -4,11 +4,22 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Test and build a DMG without publishing
+        type: choice
+        options:
+          - xcode-27
+          - macos-26
 
 jobs:
   release:
-    if: github.event.deleted == false
-    runs-on: macos-26
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'xcode-27' }}
+    timeout-minutes: 20
     permissions:
       contents: write
 
@@ -20,6 +31,7 @@ jobs:
           persist-credentials: false
 
       - name: Check that main contains the tagged commit
+        if: github.event_name == 'push'
         run: |
           if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
             echo "::error::Merge the tagged commit into main before publishing $GITHUB_REF_NAME."
@@ -27,18 +39,30 @@ jobs:
           fi
 
       - name: Set app version
+        if: github.event_name == 'push'
         run: |
           plist=Resources/Info.plist
           base=$(plutil -extract CFBundleVersion raw "$plist")
           plutil -replace CFBundleShortVersionString -string "${GITHUB_REF_NAME#v}" "$plist"
           plutil -replace CFBundleVersion -string "$((base + GITHUB_RUN_NUMBER))" "$plist"
 
-      - name: Test and build DMG
+      - name: Build tests
         run: |
-          swift test --disable-automatic-resolution
-          ./build.sh --dmg
+          xcodebuild -version
+          swift --version
+          swift build --build-tests --disable-automatic-resolution
+
+      - name: Run tests
+        timeout-minutes: 5
+        env:
+          NSUnbufferedIO: "YES"
+        run: swift test --skip-build --disable-automatic-resolution
+
+      - name: Build and verify DMG
+        run: ./build.sh --dmg
 
       - name: Publish release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
