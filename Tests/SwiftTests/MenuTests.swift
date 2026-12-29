@@ -34,6 +34,21 @@ final class MenuTests: XCTestCase {
         XCTAssertFalse(locked.canPerformDeviceAction)
     }
 
+    @MainActor func testKeySymbolFollowsPINAuthorizationOnTheSameConnection() throws {
+        let model = SigningModel()
+        func check(_ grant: PINAuthorization, _ symbol: String, state: String = "ready") throws {
+            let status = ServiceStatus(state, token: "A", message: "", pinAuthorization: grant)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+            XCTAssertEqual(model.status.keySymbolName, symbol)
+        }
+        try check(.idle, "key")
+        try check(.authorizing, "key")
+        try check(.authorized, "key.fill")
+        try check(.idle, "key")
+        try check(.authorized, "key.fill")
+        try check(.authorized, "key", state: "absent")
+    }
+
     @MainActor private func withMenu(_ run: (SigningModel, NSView, MenuPageController) throws -> Void) throws {
         _ = NSApplication.shared
         let model = SigningModel()
@@ -334,6 +349,7 @@ final class MenuTests: XCTestCase {
         XCTAssertNil(model.status.pauseOperation(for: .git, enabled: false))
         try emit(.paused, .paused, .authorized)
         XCTAssertEqual(model.status.deviceAction, .revoke)
+        XCTAssertEqual(model.status.keySymbolName, "key.fill")
         XCTAssertEqual(model.status.pauseOperation(for: .login, enabled: true), .resume)
         XCTAssertNil(model.status.pauseOperation(for: .login, enabled: false))
         try emit(.paused, .paused, .idle)
@@ -355,6 +371,7 @@ final class MenuTests: XCTestCase {
                 let status = ServiceStatus("ready", message: "已连接", git: slot, bindings: KeyBindings(git: key))
                 model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
                 XCTAssertNil(model.status.deviceAction)
+                XCTAssertEqual(model.status.keySymbolName, "key")
                 XCTAssertNotNil(model.status.pauseOperation(for: .git, enabled: true))
             }
         }

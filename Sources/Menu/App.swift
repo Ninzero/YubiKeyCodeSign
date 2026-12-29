@@ -18,7 +18,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
             if sshStatus?.editor?.session != oldValue.login?.editor?.session || !canEditSSHHosts { closeHostEditor() }
             bindingEditor?.standardWindowButton(.closeButton)?.isEnabled = !status.savingBindings
             hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
-            if state != oldValue.state { updateStatusIcon() }
+            if status.keySymbolName != oldValue.keySymbolName { updateStatusIcon() }
         }
     }
     var state: String { status.state }
@@ -58,7 +58,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     private func updateStatusIcon() {
-        statusItem?.button?.image = NSImage(systemSymbolName: state == "ready" ? "key.fill" : "key",
+        statusItem?.button?.image = NSImage(systemSymbolName: status.keySymbolName,
                                            accessibilityDescription: "YubiKeyCodeSign")
     }
 

@@ -72,7 +72,7 @@ struct PanelPageView: View {
     private var deviceHeader: some View {
         let ready = status.state == "ready"
         return HStack(spacing: 8) {
-            Image(systemName: ready ? "key.fill" : "key")
+            Image(systemName: status.keySymbolName)
             Text(status.deviceTitle).font(.headline).fixedSize()
             Spacer()
             Circle().fill(ready ? Color.green : status.state == "absent" ? Color.secondary : Color.orange)
