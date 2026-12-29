@@ -182,15 +182,13 @@ struct PanelPageView: View {
             Divider()
             row("查看签名记录", icon: "clock") { navigation?.push(.gitHistory) }
         }
-        section {
-            row("签名密钥", icon: "key.horizontal", detail: status.bindings.git?.slot.name) { navigation?.push(.gitKey) }
-        }
+        section { keyRow(.git) }
     }
 
     private var gitNotice: String? {
         guard model.managesGit else { return nil }
         switch status.git {
-        case .unbound: return "请在“签名密钥”中选择一把密钥。"
+        case .unbound: return "请在“\(MenuPage.gitKey.title)”中选择一把密钥。"
         case .keyError(let error), .failed(let error): return error
         case .needsPIN: return "请在首页选择“输入 PIN”，授权本次连接。"
         case .checking: return "正在检查签名密钥。"

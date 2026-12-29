@@ -178,6 +178,20 @@ final class MenuTests: XCTestCase {
         XCTAssertNil(panel.windows[.home])
     }
 
+    func testSSHOverviewGuidesSetupWithoutHidingKeyNotices() {
+        var login = LoginStatus()
+        func overview(_ slot: SlotStatus) -> String? {
+            ServiceStatus("ready", message: "", ssh: slot, login: login).sshOverviewNotice
+        }
+        XCTAssertTrue(overview(.unbound)?.contains("登录密钥") == true)
+        XCTAssertTrue(overview(.needsPIN)?.contains("输入 PIN") == true)
+        let paired = SlotStatus.paired(Data([1]))
+        XCTAssertTrue(overview(paired)?.contains("登录密钥") == true)
+        XCTAssertTrue(overview(paired)?.contains("复制 SSH 配置行") == true)
+        login.phase = .ready(hostCount: 1)
+        XCTAssertNil(overview(paired))
+    }
+
     func testSSHPanelPreservesHostWarningsAndKeyErrors() {
         var login = LoginStatus()
         func notice(_ slot: SlotStatus = .paired(Data([1]))) -> String? {

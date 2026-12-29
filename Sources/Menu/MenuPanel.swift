@@ -12,7 +12,7 @@ enum MenuPage: Hashable {
         case .ssh: "SSH 登录"
         case .settings: "通用设置"
         case .gitKey: "签名密钥"
-        case .sshKey: "密钥与配置"
+        case .sshKey: "登录密钥"
         case .hosts: "指定主机"
         case .gitHistory, .sshHistory: "签名记录"
         }

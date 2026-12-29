@@ -3,11 +3,18 @@ import SigningShared
 import SwiftUI
 
 extension ServiceStatus {
+    var sshOverviewNotice: String? {
+        if ssh?.pairedKey != nil, login?.phase == .noHosts {
+            return "请先添加主机。首次使用时，请在“\(MenuPage.sshKey.title)”中复制 SSH 配置行。"
+        }
+        return sshNotice
+    }
+
     var sshNotice: String? {
         switch ssh {
         case .keyError(let error), .failed(let error): return error
         case .needsPIN: return "请在首页选择“输入 PIN”，授权本次连接。"
-        case .unbound: return "请在“密钥与配置”中选择登录密钥。"
+        case .unbound: return "请在“\(MenuPage.sshKey.title)”中选择一把密钥。"
         default: break
         }
         switch login?.phase {
@@ -61,7 +68,7 @@ extension PanelPageView {
             if settings.enabled && settings.allowLocked && binding?.pin == .always {
                 hint("这把密钥每次都要输入 PIN，锁屏时仍会暂停登录。")
             }
-            if settings.enabled, let notice = status.sshNotice { hint(notice) }
+            if settings.enabled, let notice = status.sshOverviewNotice { hint(notice) }
             section {
                 pauseButton(.login, enabled: settings.enabled)
                 Divider()
@@ -71,9 +78,7 @@ extension PanelPageView {
                 row("查看签名记录", icon: "clock") { navigation?.push(.sshHistory) }
                     .disabled(!settings.enabled || model.sshStatus == nil)
             }
-            section {
-                row("密钥与配置", icon: "slider.horizontal.3") { navigation?.push(.sshKey) }
-            }
+            section { keyRow(.login) }
         }
     }
 
@@ -167,7 +172,7 @@ struct SSHHostEditor: View {
                 Text("最多 \(LoginHostList.limit) 个主机，精确匹配。未列出的主机沿用原 SSH 配置。")
                     .foregroundStyle(.secondary)
             }
-            Text("首次使用时，请在“SSH 登录 → 密钥与配置”中点按“复制 SSH 配置行”，粘贴到 ~/.ssh/config 开头。")
+            Text("首次使用时，请在“SSH 登录 → \(MenuPage.sshKey.title)”中点按“复制 SSH 配置行”，粘贴到 ~/.ssh/config 开头。")
                 .font(.callout)
             HStack {
                 if saving {

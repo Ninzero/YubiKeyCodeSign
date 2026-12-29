@@ -164,6 +164,13 @@ extension PanelPageView {
         .help("只影响本次连接中的\(purpose.title)，保留授权和开关设置")
     }
 
+    func keyRow(_ purpose: KeyPurpose) -> some View {
+        let destination: MenuPage = purpose == .git ? .gitKey : .sshKey
+        return row(destination.title, icon: "key.horizontal", detail: status.bindings[purpose]?.slot.name) {
+            navigation?.push(destination)
+        }
+    }
+
     func keyDetails(_ purpose: KeyPurpose, enabled: Bool) -> some View {
         let binding = model.canEditBindings ? status.bindings[purpose] : nil
         let slot = status[purpose]
