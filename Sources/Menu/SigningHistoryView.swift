@@ -70,7 +70,7 @@ struct HistoryItem: Hashable {
         case .fallback: "未接管"
         }
         reason = outcome == .fallback ? "预检未通过，沿用原 SSH 配置" : nil
-        note = outcome == .fallback ? "本次预检未选用 YubiKey。无法确认后续使用的密钥或登录结果。" : nil
+        note = outcome == .fallback ? "本次预检只记录了主机别名，无法确认后续使用的密钥或登录结果。" : nil
         if outcome != .fallback, let key = event.fingerprint {
             fingerprints = [.signingKey(key, outcome: outcome)]
         } else {
@@ -121,17 +121,14 @@ struct HistoryList: View {
     let items: [HistoryItem]
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            rows.fixedSize(horizontal: false, vertical: true)
-            ScrollViewReader { proxy in
-                ScrollView { rows }
-                    .task(id: expanded) {
-                        guard let expanded else { return }
-                        // The expanded row may be the first one to need a scroll view.
-                        await Task.yield()
-                        if !Task.isCancelled { proxy.scrollTo(expanded, anchor: .center) }
-                    }
-            }
+        // Keep the same rows alive when expanding one makes the list scrollable.
+        ScrollViewReader { proxy in
+            ScrollView { rows }
+                .task(id: expanded) {
+                    guard let expanded else { return }
+                    await Task.yield()
+                    if !Task.isCancelled { proxy.scrollTo(expanded, anchor: .center) }
+                }
         }
         .frame(maxHeight: 256)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
@@ -174,9 +171,16 @@ struct HistoryList: View {
 
 private struct HistoryRow: View {
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: HistoryItem
     let expanded: Bool
     let toggle: () -> Void
+
+    private var headerAnimation: Animation? {
+        guard item.status != nil, !reduceMotion else { return nil }
+        // A zero-duration reset also stops an in-flight slide if the row is closed early.
+        return expanded ? .easeOut(duration: 0.14) : .linear(duration: 0)
+    }
 
     private var statusColor: Color {
         switch item.outcome {
@@ -203,16 +207,24 @@ private struct HistoryRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         icon
-                        Text(item.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        Text(item.title).fontWeight(.medium)
+                            .contentTransition(.identity)
+                            .lineLimit(expanded && item.status != nil ? nil : 1).truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .clipped()
                         if let status = item.status {
                             Text(status).font(.callout).fixedSize().foregroundStyle(statusColor)
                         }
-                        Text(item.time, format: Date.FormatStyle.historyTime(locale: locale))
-                            .monospacedDigit().font(.callout).foregroundStyle(.secondary).fixedSize()
+                        if !expanded {
+                            Text(item.time, format: Date.FormatStyle.historyTime(locale: locale))
+                                .monospacedDigit().font(.callout).foregroundStyle(.secondary).fixedSize()
+                                .transition(.identity)
+                        }
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                             .rotationEffect(.degrees(expanded ? 90 : 0)).accessibilityHidden(true)
                     }
+                    .animation(headerAnimation, value: expanded)
                     if let reason = item.reason {
                         Text(reason).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true).padding(.leading, 24)
@@ -222,6 +234,13 @@ private struct HistoryRow: View {
             }
             .modifier(RowFocus(navigates: true))
             .accessibilityValue(expanded ? "已展开" : "已折叠")
+            .contextMenu {
+                if item.status != nil {
+                    Button(item.outcome == .fallback ? "复制主机别名" : "复制登录目标") {
+                        copyToClipboard(item.title)
+                    }
+                }
+            }
             if expanded { details }
         }
         .buttonStyle(PanelRowStyle(highlightsOnHover: false))
@@ -232,10 +251,6 @@ private struct HistoryRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.time, format: Date.FormatStyle.historyTime(locale: locale, date: .abbreviated))
                 .foregroundStyle(.secondary)
-            if item.status != nil {
-                Text(item.outcome == .fallback ? "主机别名　" + item.title : item.title)
-                    .textSelection(.enabled)
-            }
             if let note = item.note { Text(note).foregroundStyle(.secondary) }
             ForEach(item.fingerprints, id: \.label) { fingerprint in
                 ClipboardButton(value: fingerprint.value) { copied in
