@@ -1,3 +1,4 @@
+import AppKit
 import SigningShared
 import SwiftUI
 
@@ -59,6 +60,11 @@ struct BindingEditor: View {
 
     var body: some View {
         let command = Control(.bind, token: status.token, bindings: draft, requestID: status.inventoryID)
+        let canApply = status.canApply(command)
+        let needsFingerprintCheck = KeyPurpose.allCases.contains { purpose in
+            guard let selected = draft[purpose] else { return false }
+            return selected.key != status.bindings[purpose]?.key
+        }
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 if status.scanning {
@@ -76,8 +82,6 @@ struct BindingEditor: View {
             Divider()
             selection(.login)
             Divider()
-            Text("请核对公钥指纹。接管开关保持原设置，解除绑定不会删除卡上密钥。")
-                .foregroundStyle(.secondary)
             if let git = draft.git, git.key == draft.login?.key {
                 warning("两个功能将使用同一把密钥。更换或撤销此密钥可能同时影响两项用途。")
             }
@@ -90,6 +94,9 @@ struct BindingEditor: View {
             }
             if let message = status.bindingError { Text(message).foregroundStyle(.red) }
             HStack {
+                if canApply && needsFingerprintCheck {
+                    Text("请核对公钥指纹。").foregroundStyle(.secondary)
+                }
                 if status.savingBindings {
                     ProgressView().controlSize(.small)
                     Text("正在复核密钥…")
@@ -102,7 +109,7 @@ struct BindingEditor: View {
                     model.send(.bind, bindings: draft, requestID: command.requestID)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!status.canApply(command))
+                .disabled(!canApply)
             }
         }
         .padding(20)
@@ -115,9 +122,21 @@ struct BindingEditor: View {
         Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
     }
 
+    private func unbindLabel(for slots: [SlotInfo]) -> Text {
+        let action = "解除绑定"
+        let hint = "不会移除卡上密钥"
+        // Native menus flatten the label into one attributed title, ignoring HStack spacers.
+        let font = NSFont.menuFont(ofSize: 0)
+        func width(_ text: String) -> CGFloat { text.size(withAttributes: [.font: font]).width }
+        let menuWidth = slots.map { width($0.menuTitle) }.max() ?? 0
+        let gap = Text(" ").kerning(max(16, menuWidth - width("\(action) \(hint)")))
+        return Text("\(action)\(gap)\(Text(hint).foregroundColor(.secondary))")
+    }
+
     private func selection(_ purpose: KeyPurpose) -> some View {
         let saved = status.bindings[purpose]
         let selected = draft[purpose]
+        let slots = status.slots.filter { showEmpty || !$0.empty }
         let match = status.slots.first { $0.binding == selected && selected != nil }
         return VStack(alignment: .leading, spacing: 7) {
             HStack {
@@ -125,19 +144,19 @@ struct BindingEditor: View {
                     .font(.headline)
                 Spacer()
                 Menu {
-                    Button(saved == nil ? "暂不绑定" : "解除绑定") { draft[purpose] = nil }
+                    Button { draft[purpose] = nil } label: {
+                        if saved != nil { unbindLabel(for: slots) }
+                        else { Text("暂不绑定") }
+                    }
                     if let saved, !status.slots.contains(where: { $0.binding == saved }) {
                         Button("保留原 \(saved.slot.name) 绑定") { draft[purpose] = saved }
                     }
                     Divider()
-                    ForEach(status.slots.filter { showEmpty || !$0.empty }, id: \.slot) { slot in
-                        Button {
-                            if let key = slot.binding { draft[purpose] = key }
-                        } label: {
-                            if slot.binding != nil && slot.binding == selected {
-                                Label(slot.menuTitle, systemImage: "checkmark")
-                            } else { Text(slot.menuTitle) }
-                        }
+                    ForEach(slots, id: \.slot) { slot in
+                        Toggle(slot.menuTitle, isOn: Binding(
+                            get: { slot.binding != nil && slot.binding == selected },
+                            set: { if $0, let key = slot.binding { draft[purpose] = key } }
+                        ))
                         .disabled(slot.binding == nil)
                     }
                 } label: {
@@ -150,8 +169,7 @@ struct BindingEditor: View {
             if let key = selected {
                 let copies = status.otherSlots(for: key)
                 Text(key.fingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                Text(key.policy + "　" + key.interaction)
-                    .foregroundStyle(.secondary)
+                Text(key.policy).foregroundStyle(.secondary).help(key.policySummary)
                 if !copies.isEmpty && !status.scanning {
                     warning("槽位 \(copies.map(\.name).joined(separator: "、")) 也有这一公钥。其他副本可能使用更宽松的策略。")
                 }
@@ -165,7 +183,7 @@ struct BindingEditor: View {
                         .font(.callout)
                 }
             } else {
-                Text(saved == nil ? "可以稍后再选择密钥。" : "将解除此功能的密钥绑定。")
+                Text(saved == nil ? "可以稍后再选择密钥。" : "仅解除绑定，不会删除卡上的密钥。")
                     .foregroundStyle(.secondary)
             }
         }

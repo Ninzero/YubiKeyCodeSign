@@ -2,7 +2,7 @@ import AppKit
 import SigningShared
 import SwiftUI
 
-private extension KeyBinding {
+extension KeyBinding {
     var policySummary: String {
         let pinText = switch pin {
         case .once: "每次授权输入一次 PIN"
