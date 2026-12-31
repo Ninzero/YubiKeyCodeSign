@@ -95,14 +95,16 @@ struct GitHistoryView: View {
     }
 
     @StateObject private var history: History
+    private let fillsWindow: Bool
 
-    init(store: SigningHistory = .current) {
+    init(store: SigningHistory = .current, fillsWindow: Bool = false) {
         // The panel measures fittingSize before onAppear to set the transition's target height.
         _history = StateObject(wrappedValue: History(store: store))
+        self.fillsWindow = fillsWindow
     }
 
     var body: some View {
-        HistoryList(items: history.items)
+        HistoryList(items: history.items, fillsWindow: fillsWindow)
         HStack {
             Text("最多保留 20 条记录").foregroundStyle(.secondary)
             Spacer()
@@ -119,6 +121,7 @@ struct HistoryList: View {
     @Selection private var expanded: HistoryItem?
     @Environment(\.calendar) private var calendar
     let items: [HistoryItem]
+    var fillsWindow = false
 
     var body: some View {
         // Keep the same rows alive when expanding one makes the list scrollable.
@@ -130,7 +133,7 @@ struct HistoryList: View {
                     if !Task.isCancelled { proxy.scrollTo(expanded, anchor: .center) }
                 }
         }
-        .frame(maxHeight: 256)
+        .frame(maxHeight: fillsWindow ? .infinity : 256)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))

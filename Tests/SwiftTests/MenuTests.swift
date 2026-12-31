@@ -159,6 +159,57 @@ final class MenuTests: XCTestCase {
         }
     }
 
+    @MainActor func testDetachedWindowsKeepIndependentSizesAcrossNavigationAndReopening() throws {
+        try withMenu { model, button, _ in
+            let menu = model.menuPanel
+            @MainActor func detach(_ section: MenuPage) throws -> NSWindow {
+                if menu.popover == nil { menu.toggle(for: model, relativeTo: button) }
+                let popover = try XCTUnwrap(menu.popover)
+                popover.animates = false
+                XCTAssertEqual(popover.contentSize.width, 346)
+                let controller = try XCTUnwrap(popover.contentViewController as? MenuPageController)
+                controller.push(section)
+                controller.detach()
+                let window = try XCTUnwrap(menu.windows[section])
+                XCTAssertTrue(window.styleMask.contains(.resizable))
+                return window
+            }
+            @MainActor func check(_ window: NSWindow, size: NSSize) throws {
+                window.layoutIfNeeded()
+                let container = try XCTUnwrap(window.contentView)
+                XCTAssertEqual(window.contentLayoutRect.size, size)
+                XCTAssertEqual(container.bounds.size, size)
+                XCTAssertFalse(container.subviews.isEmpty)
+                for page in container.subviews { XCTAssertEqual(page.frame.size, size) }
+            }
+
+            let git = try detach(.git)
+            let ssh = try detach(.ssh)
+            let small = NSSize(width: 360, height: 220)
+            let large = NSSize(width: 620, height: 460)
+            XCTAssertEqual(git.contentMinSize, small)
+            XCTAssertEqual(ssh.contentMinSize, small)
+            git.setContentSize(small)
+            ssh.setContentSize(large)
+            try check(git, size: small)
+            try check(ssh, size: large)
+
+            let pages = try XCTUnwrap(ssh.contentViewController as? MenuPageController)
+            pages.push(.sshKey)
+            ssh.setContentSize(small)
+            try check(ssh, size: small)
+            pages.back()
+            ssh.setContentSize(large)
+            pages.stop()
+            try check(ssh, size: large)
+            try check(git, size: small)
+
+            menu.closeAll()
+            try check(detach(.ssh), size: large)
+            try check(detach(.git), size: small)
+        }
+    }
+
     @MainActor func testWindowFallbackClosesOnLockDeviceChangeAndLossOfService() throws {
         _ = NSApplication.shared
         let model = SigningModel()
@@ -172,6 +223,7 @@ final class MenuTests: XCTestCase {
         try update("A")
         panel.toggle(for: model, relativeTo: missingAnchor)
         let window = try XCTUnwrap(panel.windows[.home])
+        XCTAssertFalse(window.styleMask.contains(.resizable))
         (window.contentViewController as? MenuPageController)?.push(.ssh)
         try update("A")
         XCTAssertIdentical(panel.windows[.home], window)

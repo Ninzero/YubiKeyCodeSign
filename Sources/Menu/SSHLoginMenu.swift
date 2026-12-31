@@ -119,7 +119,7 @@ extension PanelPageView {
                             .padding(.horizontal, 12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(height: min(CGFloat(names.count) * 32 + 4, 216))
+                        .frame(height: surface == .sectionWindow ? nil : min(CGFloat(names.count) * 32 + 4, 216))
                     }
                 }
                 Text("按域名或别名精确匹配，未列出的主机沿用原 SSH 配置。")

@@ -6,40 +6,60 @@ import SwiftUI
 struct PanelPageView: View {
     @ObservedObject var model: SigningModel
     let page: MenuPage
-    let detached: Bool
-    let width: CGFloat
+    let surface: MenuSurface
     weak var navigation: MenuPageController?
+    var detached: Bool { surface != .popover }
     var status: ServiceStatus { model.status }
 
     var body: some View {
+        if surface == .sectionWindow {
+            layout.frame(idealWidth: surface.initialWidth, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            layout
+                .frame(width: surface.initialWidth)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    // Resizing an AppKit window during a SwiftUI layout pass is reentrant.
+                    DispatchQueue.main.async { [weak navigation] in navigation?.updateHeight(height, for: page) }
+                }
+                // Keep the header in place until AppKit applies the measured height.
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        }
+    }
+
+    private var layout: some View {
         VStack(alignment: .leading, spacing: 10) {
             if page == .home { deviceHeader }
             else { header }
-            switch page {
-            case .home: home
-            case .git: gitOverview
-            case .gitKey: gitKey
-            case .ssh: sshOverview
-            case .sshKey: sshSetup
-            case .hosts: hosts
-            case .gitHistory: GitHistoryView()
-            case .sshHistory:
-                let events = model.sshStatus?.recent ?? SigningHistory.current.recentLogins()
-                HistoryList(items: events.map(HistoryItem.init(login:)))
-                Text("最多保留 20 条记录，登录结果由服务器决定。")
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 3)
-            case .settings: settingsPage
+            // List pages scroll just their rows, keeping actions and captions visible.
+            if surface == .sectionWindow && ![.gitHistory, .sshHistory, .hosts].contains(page) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) { content }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                content
             }
         }
         .padding(detached ? 18 : 14)
-        .frame(width: width)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
-            // Resizing an AppKit window during a SwiftUI layout pass is reentrant.
-            DispatchQueue.main.async { [weak navigation] in navigation?.updateHeight(height, for: page) }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .home: home
+        case .git: gitOverview
+        case .gitKey: gitKey
+        case .ssh: sshOverview
+        case .sshKey: sshSetup
+        case .hosts: hosts
+        case .gitHistory: GitHistoryView(fillsWindow: surface == .sectionWindow)
+        case .sshHistory:
+            let events = model.sshStatus?.recent ?? SigningHistory.current.recentLogins()
+            HistoryList(items: events.map(HistoryItem.init(login:)), fillsWindow: surface == .sectionWindow)
+            Text("最多保留 20 条记录，登录结果由服务器决定。")
+                .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 3)
+        case .settings: settingsPage
         }
-        // Keep the header in place until AppKit applies the measured height.
-        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
     }
 
     private var header: some View {

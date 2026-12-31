@@ -35,8 +35,8 @@ final class HistoryTests: XCTestCase {
         let items = login.recent.map(HistoryItem.init(login:))
         for width: CGFloat in [318, 384] {
             for cycle in ["h12", "h23"] {
-                func size(_ count: Int) -> CGSize {
-                    let view = HistoryList(items: Array(items.prefix(count)))
+                func size(_ count: Int, fillsWindow: Bool = false) -> CGSize {
+                    let view = HistoryList(items: Array(items.prefix(count)), fillsWindow: fillsWindow)
                         .environment(\.locale, Locale(identifier: "zh_CN@hours=" + cycle))
                         .frame(width: width).fixedSize(horizontal: false, vertical: true)
                     return NSHostingView(rootView: view).fittingSize
@@ -47,6 +47,7 @@ final class HistoryTests: XCTestCase {
                 XCTAssertLessThan(single.height, several.height)
                 XCTAssertLessThan(several.height, full.height)
                 XCTAssertEqual(full.height, 256)
+                XCTAssertGreaterThan(size(20, fillsWindow: true).height, full.height)
             }
         }
     }
@@ -57,8 +58,9 @@ final class HistoryTests: XCTestCase {
         let model = SigningModel()
         let status = ServiceStatus("ready", message: "", login: LoginStatus())
         model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
-        for width: CGFloat in [346, 420] {
-            let page = PanelPageView(model: model, page: .sshHistory, detached: width == 420, width: width, navigation: nil)
+        for surface in [MenuSurface.popover, .fallbackWindow, .sectionWindow] {
+            let width = surface.initialWidth
+            let page = PanelPageView(model: model, page: .sshHistory, surface: surface, navigation: nil)
             let host = NSHostingView(rootView: page)
             host.sizingOptions = [.intrinsicContentSize]
             let height = host.fittingSize.height

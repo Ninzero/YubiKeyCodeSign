@@ -28,11 +28,18 @@ enum MenuPage: Hashable {
     }
 }
 
+enum MenuSurface {
+    case popover, fallbackWindow, sectionWindow
+
+    var initialWidth: CGFloat { self == .popover ? 346 : 420 }
+}
+
 /// Navigation is local to each surface. Only the live device model is shared.
 @MainActor
 final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private(set) var popover: NSPopover?
     private(set) var windows: [MenuPage: NSWindow] = [:]
+    private var sectionSizes: [MenuPage: NSSize] = [:]
     private var dismissalEvent: TimeInterval?
 
     func toggle(for model: SigningModel, relativeTo anchor: NSView) {
@@ -48,7 +55,7 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.delegate = self
-        let controller = MenuPageController(model: model, path: [.home], detached: false)
+        let controller = MenuPageController(model: model, path: [.home], surface: .popover)
         popover.contentViewController = controller
         popover.contentSize = controller.preferredContentSize
         self.popover = popover
@@ -79,11 +86,17 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     private func openWindow(for model: SigningModel, path: [MenuPage]) {
         guard let root = path.first, !bringForward(root) else { return }
-        let controller = MenuPageController(model: model, path: path, detached: true)
+        let surface: MenuSurface = root == .home ? .fallbackWindow : .sectionWindow
+        let controller = MenuPageController(model: model, path: path, surface: surface)
         let window = NSWindow(contentViewController: controller)
         window.title = root.title
-        window.styleMask = [.titled, .closable, .miniaturizable]
-        window.setContentSize(controller.preferredContentSize)
+        if surface == .sectionWindow {
+            window.contentMinSize = NSSize(width: 360, height: 220)
+            if let size = sectionSizes[root] { window.setContentSize(size) }
+        } else {
+            window.styleMask.remove(.resizable)
+            window.setContentSize(controller.preferredContentSize)
+        }
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -107,9 +120,11 @@ final class MenuPanel: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
+        guard let window = notification.object as? NSWindow,
+              let root = windows.first(where: { $0.value === window })?.key else { return }
         (window.contentViewController as? MenuPageController)?.stop()
-        windows = windows.filter { $0.value !== window }
+        if root != .home { sectionSizes[root] = window.contentLayoutRect.size }
+        windows[root] = nil
     }
 }
 
@@ -124,19 +139,18 @@ private final class PageContainer: NSView {
 @MainActor
 final class MenuPageController: NSViewController {
     private let model: SigningModel
-    private let detached: Bool
+    private let surface: MenuSurface
     private let container = PageContainer()
     private var current: NSHostingView<PanelPageView>?
     private var transition: Task<Void, Never>?
     private var keyMonitor: Any?
     private(set) var path: [MenuPage]
     var page: MenuPage { path.last ?? .home }
-    private var width: CGFloat { detached ? 420 : 346 }
 
-    init(model: SigningModel, path: [MenuPage], detached: Bool) {
+    init(model: SigningModel, path: [MenuPage], surface: MenuSurface) {
         self.model = model
         self.path = path
-        self.detached = detached
+        self.surface = surface
         super.init(nibName: nil, bundle: nil)
         container.wantsLayer = true
         container.layer?.masksToBounds = true
@@ -161,8 +175,8 @@ final class MenuPageController: NSViewController {
     }
 
     func close() {
-        if detached { view.window?.performClose(nil) }
-        else { model.menuPanel.popover?.performClose(nil) }
+        if surface == .popover { model.menuPanel.popover?.performClose(nil) }
+        else { view.window?.performClose(nil) }
     }
 
     func detach() { model.menuPanel.detach(for: model, from: self) }
@@ -170,21 +184,31 @@ final class MenuPageController: NSViewController {
     private func displayPage(backwards: Bool) {
         finishTransition()
         let old = current
-        let content = PanelPageView(model: model, page: page, detached: detached, width: width, navigation: self)
+        let content = PanelPageView(model: model, page: page, surface: surface, navigation: self)
         let incoming = NSHostingView(rootView: content)
         incoming.sizingOptions = [.intrinsicContentSize]
         current = incoming
         container.addSubview(incoming)
-        let height = ceil(incoming.fittingSize.height)
-        incoming.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        if surface == .sectionWindow {
+            // preferredContentSize would constrain the window back to its initial size.
+            if old == nil {
+                let height = min(480, max(260, ceil(incoming.fittingSize.height)))
+                container.setFrameSize(NSSize(width: surface.initialWidth, height: height))
+            }
+            incoming.sizingOptions = []
+            incoming.autoresizingMask = [.width, .height]
+            incoming.frame = container.bounds
+        } else {
+            incoming.frame = NSRect(x: 0, y: 0, width: surface.initialWidth, height: ceil(incoming.fittingSize.height))
+        }
+        let height = incoming.frame.height
         guard let old, view.window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             old?.removeFromSuperview()
             resize(height)
             return
         }
 
-        // Move the entire page, including the toolbar. Drive the bottom edge
-        // with the same clock, keeping the menu bar anchor and width fixed.
+        // Move the whole page and animate the popover's bottom edge on the same clock.
         let startHeight = container.frame.height
         let start = ProcessInfo.processInfo.systemUptime
         let fps = max(60, view.window?.screen?.maximumFramesPerSecond ?? 60)
@@ -201,8 +225,9 @@ final class MenuPageController: NSViewController {
             while let self, !Task.isCancelled {
                 let t = min(1, (ProcessInfo.processInfo.systemUptime - start) / 0.255)
                 let progress = CGFloat(1 - pow(1 - t, 3))
-                old.setFrameOrigin(.init(x: self.width * (backwards ? 1 : -0.38) * progress, y: 0))
-                incoming.setFrameOrigin(.init(x: self.width * (backwards ? -0.4 : 1) * (1 - progress), y: 0))
+                let width = self.container.bounds.width
+                old.setFrameOrigin(.init(x: width * (backwards ? 1 : -0.38) * progress, y: 0))
+                incoming.setFrameOrigin(.init(x: width * (backwards ? -0.4 : 1) * (1 - progress), y: 0))
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 mask.frame = CGRect(x: 0, y: 0, width: front.frame.minX - behind.frame.minX, height: behind.frame.height)
@@ -217,19 +242,20 @@ final class MenuPageController: NSViewController {
     }
 
     func updateHeight(_ height: CGFloat, for page: MenuPage) {
-        guard page == self.page, let current, height > 0 else { return }
-        current.setFrameSize(.init(width: width, height: ceil(height)))
+        guard surface != .sectionWindow, page == self.page, let current, height > 0 else { return }
+        current.setFrameSize(.init(width: surface.initialWidth, height: ceil(height)))
         if !container.moving { resize(height) }
     }
 
     private func resize(_ height: CGFloat) {
-        let size = NSSize(width: width, height: ceil(height))
+        guard surface != .sectionWindow else { return }
+        let size = NSSize(width: surface.initialWidth, height: ceil(height))
         guard preferredContentSize != size else { return }
         preferredContentSize = size
         if let popover = model.menuPanel.popover, popover.contentViewController === self {
             popover.animates = false
             popover.contentSize = size
-        } else if detached, let window = view.window {
+        } else if surface == .fallbackWindow, let window = view.window {
             var frame = window.frame
             let delta = size.height - container.frame.height
             frame.origin.y -= delta
