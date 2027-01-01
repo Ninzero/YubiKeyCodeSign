@@ -200,12 +200,44 @@ extension PanelPageView {
         if !detached { navigation?.close() }
     }
 
+    func preferenceBinding<Value>(_ path: KeyPath<SigningModel, Value>, set: @escaping (Value) -> Void) -> Binding<Value> {
+        let token = status.token
+        return Binding {
+            model[keyPath: path]
+        } set: { value in
+            guard model.status.token == token, model.status.consoleUnlocked else { return }
+            set(value)
+        }
+    }
+
+    @ViewBuilder
+    func takeoverSwitches(_ purpose: KeyPurpose, enabled: Binding<Bool>, allowLocked: Binding<Bool>) -> some View {
+        let action = purpose == .git ? "签名" : "登录"
+        section {
+            Toggle(isOn: enabled) {
+                rowLabel("用 YubiKey 处理 \(purpose.title)", icon: "key")
+            }
+            .padding(.horizontal, 12).frame(height: 38)
+            Divider()
+            Toggle(isOn: allowLocked) {
+                rowLabel("锁屏时仍允许\(action)", icon: "lock")
+            }
+            .padding(.horizontal, 12).frame(height: 38)
+            .disabled(!enabled.wrappedValue)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        if enabled.wrappedValue && allowLocked.wrappedValue && model.canEditBindings && status.bindings[purpose]?.pin == .always {
+            hint("这把密钥每次都要输入 PIN，锁屏时仍会暂停\(action)。")
+        }
+    }
+
     func pauseButton(_ purpose: KeyPurpose, enabled: Bool) -> some View {
         let paused = status[purpose] == .paused
         let operation = status.pauseOperation(for: purpose, enabled: enabled)
         let token = status.token
         return row(paused ? "恢复使用" : "临时暂停", icon: paused ? "play.circle" : "pause.circle", arrow: false) {
-            let active = purpose == .git ? model.managesGit : model.sshSettings.enabled
+            let active = purpose == .git ? model.gitSettings.enabled : model.sshSettings.enabled
             guard let operation, model.status.token == token, model.status.consoleUnlocked,
                   model.status.pauseOperation(for: purpose, enabled: active) == operation else { return }
             model.send(operation, purpose: purpose)

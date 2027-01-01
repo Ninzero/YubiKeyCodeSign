@@ -136,8 +136,8 @@ struct PanelPageView: View {
     }
 
     private var gitSummary: String {
-        if model.managesGit, status.gitError == nil, case .keyError = status.git { return "密钥异常" }
-        return status.gitSummary(enabled: model.managesGit)
+        if model.gitSettings.enabled, status.gitError == nil, case .keyError = status.git { return "密钥异常" }
+        return status.gitSummary(enabled: model.gitSettings.enabled, allowLocked: model.gitSettings.allowLocked)
     }
 
     private var sshSummary: String {
@@ -160,7 +160,7 @@ struct PanelPageView: View {
         }
         section {
             row("Git 签名", icon: "arrow.triangle.branch", detail: gitSummary,
-                attention: status.gitError != nil || (model.managesGit && status.needsAttention(.git))) {
+                attention: status.gitError != nil || (model.gitSettings.enabled && status.needsAttention(.git))) {
                 navigation?.push(.git)
             }
             Divider()
@@ -210,26 +210,17 @@ struct PanelPageView: View {
     }
 
     @ViewBuilder private var gitOverview: some View {
-        let token = status.token
-        section {
-            Toggle(isOn: Binding(get: { model.managesGit }, set: { value in
-                guard model.status.consoleUnlocked, model.status.token == token else { return }
-                model.setManagesGit(value)
-            })) {
-                rowLabel("用 YubiKey 处理 Git 签名", icon: "key")
-            }
-            .padding(.horizontal, 12).frame(height: 38)
-            .toggleStyle(.switch).controlSize(.small)
-        }
+        let switches = preferenceBinding(\.gitSettings, set: model.setGit)
+        takeoverSwitches(.git, enabled: switches.enabled, allowLocked: switches.allowLocked)
         if let error = status.gitError {
             hint(error)
             if status.state != "error" {
-                Button("重试 Git 配置") { model.send(model.managesGit ? .enableGit : .disableGit) }
+                Button("重试 Git 配置") { model.send(.configureGit) }
             }
         }
         if let notice = gitNotice { hint(notice) }
         section {
-            pauseButton(.git, enabled: model.managesGit)
+            pauseButton(.git, enabled: model.gitSettings.enabled)
             Divider()
             row("管理指定应用", icon: "square.grid.2x2", detail: status.gitApps?.scopeSummary,
                 attention: status.gitApps?.forwardsAll == true || status.gitApps?.error != nil) {
@@ -243,7 +234,7 @@ struct PanelPageView: View {
     }
 
     private var gitNotice: String? {
-        guard model.managesGit else { return nil }
+        guard model.gitSettings.enabled else { return nil }
         switch status.git {
         case .unbound: return "请在“\(MenuPage.gitKey.title)”中选择一把密钥。"
         case .keyError(let error), .failed(let error): return error
@@ -254,7 +245,7 @@ struct PanelPageView: View {
     }
 
     @ViewBuilder private var gitKey: some View {
-        keyDetails(.git, enabled: model.managesGit)
+        keyDetails(.git, enabled: model.gitSettings.enabled)
         if status.git != .unbound, let notice = gitNotice { hint(notice) }
         section {
             PanelCopyButton(title: "复制签名公钥", value: model.canEditBindings ? status.bindings.git?.publicKey : nil,

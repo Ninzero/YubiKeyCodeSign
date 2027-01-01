@@ -4,7 +4,7 @@ import Foundation
 // Preferences contain switches only. A preferences update must never authorize a server.
 package struct LoginSettings: Codable, Equatable, Sendable {
     package var enabled = false
-    package var allowLocked = false
+    package var allowLocked = true
 
     package init() {}
 

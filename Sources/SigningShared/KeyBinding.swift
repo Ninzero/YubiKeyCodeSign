@@ -82,8 +82,8 @@ package struct KeyBinding: Codable, Equatable, Sendable {
     package var fingerprint: String { LoginSettings.fingerprint(key) }
     /// Applies only to existing grants. Editing, pairing and granting a new
     /// session always require an unlocked console.
-    package func allowsLockedUse(for purpose: KeyPurpose, allowLockedLogin: Bool) -> Bool {
-        pin != .always && (purpose == .git || allowLockedLogin)
+    package func allowsLockedUse(for purpose: KeyPurpose, git: GitSettings, login: LoginSettings) -> Bool {
+        pin != .always && (purpose == .git ? git.allowLocked : login.allowLocked)
     }
 
     package var policy: String { "PIN \(pin.rawValue) · Touch \(touch.rawValue)" }

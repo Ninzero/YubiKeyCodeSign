@@ -50,40 +50,13 @@ extension LoginHostEdit {
 }
 
 extension PanelPageView {
-    private func setting(_ keyPath: WritableKeyPath<LoginSettings, Bool>) -> Binding<Bool> {
-        let token = status.token
-        return Binding {
-            model.sshSettings[keyPath: keyPath]
-        } set: { value in
-            guard model.status.token == token, model.status.consoleUnlocked else { return }
-            var next = model.sshSettings
-            next[keyPath: keyPath] = value
-            model.setSSH(next)
-        }
-    }
-
     private var settings: LoginSettings { model.sshSettings }
     private var binding: KeyBinding? { model.canEditBindings ? status.bindings.login : nil }
 
     var sshOverview: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            section {
-                Toggle(isOn: setting(\.enabled)) {
-                    rowLabel("用 YubiKey 处理 SSH 登录", icon: "key")
-                }
-                .padding(.horizontal, 12).frame(height: 38)
-                Divider()
-                Toggle(isOn: setting(\.allowLocked)) {
-                    rowLabel("锁屏时仍允许登录", icon: "lock")
-                }
-                .padding(.horizontal, 12).frame(height: 38)
-                .disabled(!settings.enabled)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            if settings.enabled && settings.allowLocked && binding?.pin == .always {
-                hint("这把密钥每次都要输入 PIN，锁屏时仍会暂停登录。")
-            }
+        let switches = preferenceBinding(\.sshSettings, set: model.setSSH)
+        return VStack(alignment: .leading, spacing: 10) {
+            takeoverSwitches(.login, enabled: switches.enabled, allowLocked: switches.allowLocked)
             if settings.enabled, let notice = status.sshOverviewNotice { hint(notice) }
             section {
                 pauseButton(.login, enabled: settings.enabled)

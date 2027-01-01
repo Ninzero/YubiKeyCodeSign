@@ -204,11 +204,12 @@ final class SSHLoginTests: XCTestCase {
     func testPreferencesCannotInstallHostsAndLargestEditFitsControlChannel() throws {
         let settings = LoginSettings()
         XCTAssertFalse(settings.enabled)
-        XCTAssertFalse(settings.allowLocked)
+        XCTAssertTrue(settings.allowLocked)
         let fp = LoginSettings.fingerprint(LoginFixture().host)
         let old = Data(#"{"enabled":false,"allowLocked":false,"scope":"all","hostFingerprints":["\#(fp)"]}"#.utf8)
         let decoded = try JSONDecoder().decode(LoginSettings.self, from: old)
-        XCTAssertEqual(decoded, settings)
+        XCTAssertFalse(decoded.enabled)
+        XCTAssertFalse(decoded.allowLocked)
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("hostFingerprints"))
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("scope"))
 

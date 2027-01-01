@@ -4,6 +4,20 @@ import LocalAuthentication
 import ServiceManagement
 import SwiftUI
 
+extension GitSettings {
+    init(defaults: UserDefaults) {
+        self.init(enabled: defaults.bool(forKey: "manageGitSigning"))
+        if defaults.object(forKey: "allowLockedGitSigning") != nil {
+            allowLocked = defaults.bool(forKey: "allowLockedGitSigning")
+        }
+    }
+
+    func save(to defaults: UserDefaults) {
+        defaults.set(enabled, forKey: "manageGitSigning")
+        defaults.set(allowLocked, forKey: "allowLockedGitSigning")
+    }
+}
+
 @MainActor
 final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     @Published private(set) var status = ServiceStatus("starting", message: "正在连接服务") {
@@ -34,7 +48,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     private var token: String { status.token }
     private var serial: Int { Int(status.serial ?? 0) }
     @Published private(set) var loginStatus = SMAppService.mainApp.status
-    @Published private(set) var managesGit = UserDefaults.standard.bool(forKey: "manageGitSigning")
+    @Published private(set) var gitSettings = GitSettings(defaults: .standard)
     @Published private(set) var sshSettings: LoginSettings = {
         guard let data = UserDefaults.standard.data(forKey: "sshLoginSettings"),
               let settings = try? JSONDecoder().decode(LoginSettings.self, from: data) else { return LoginSettings() }
@@ -85,7 +99,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         let out = Pipe()
         let input = Pipe()
         task.executableURL = executable
-        task.arguments = ["--parent", String(getpid())] + (managesGit ? ["--manage-git"] : [])
+        task.arguments = ["--parent", String(getpid())]
         task.standardOutput = out
         task.standardInput = input
         task.standardError = FileHandle.nullDevice
@@ -97,6 +111,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         status = ServiceStatus("starting", message: "正在连接服务")
         process = task
         control = input.fileHandleForWriting
+        if gitSettings.enabled { send(.configureGit) }
         if sshSettings.enabled { send(.configureLogin) }
         errorOutput = ""
         Task { [weak self] in
@@ -138,6 +153,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
               loginHostEdit: LoginHostEdit? = nil, gitAppEdit: GitAppEdit? = nil,
               bindings: KeyBindings? = nil, requestID: UUID? = nil) {
         let command = Control(operation, token: token, sealedPIN: sealedPIN,
+                              gitSettings: operation == .configureGit ? gitSettings : nil,
                               loginSettings: operation == .configureLogin ? sshSettings : nil,
                               purpose: purpose, loginHostEdit: loginHostEdit, gitAppEdit: gitAppEdit,
                               bindings: bindings, requestID: requestID)
@@ -253,11 +269,11 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if alert.runModal() == .alertFirstButtonReturn && expected == token { send(.pair) }
     }
 
-    func setManagesGit(_ enabled: Bool) {
-        guard managesGit != enabled else { return }
-        managesGit = enabled
-        UserDefaults.standard.set(managesGit, forKey: "manageGitSigning")
-        send(managesGit ? .enableGit : .disableGit)
+    func setGit(_ settings: GitSettings) {
+        guard settings != gitSettings else { return }
+        gitSettings = settings
+        settings.save(to: .standard)
+        send(.configureGit)
     }
 
     @objc private func toggleMenu(_ button: NSStatusBarButton) {

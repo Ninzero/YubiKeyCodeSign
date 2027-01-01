@@ -79,16 +79,27 @@ package struct UserInteraction: Codable, Equatable, Sendable {
     }
 }
 
+package struct GitSettings: Codable, Equatable, Sendable {
+    package var enabled: Bool
+    package var allowLocked: Bool
+
+    package init(enabled: Bool = false, allowLocked: Bool = true) {
+        self.enabled = enabled
+        self.allowLocked = allowLocked
+    }
+}
+
 package struct Control: Codable, Sendable {
     package static let maxFrame = 8192 // Includes up to 16 hostnames and JSON framing.
     package enum Operation: String, Codable, Sendable {
-        case pair, pause, resume, refresh, enableGit, disableGit
-        case configureLogin, refreshKey, setLoginHosts, setGitApps, scanSlots, bind
+        case pair, pause, resume, refresh, configureGit, configureLogin
+        case refreshKey, setLoginHosts, setGitApps, scanSlots, bind
         case authorize, revokePIN, providePIN, cancelInteraction
     }
     package let op: Operation
     package let token: String
     package let sealedPIN: Data?
+    package let gitSettings: GitSettings?
     package let loginSettings: LoginSettings?
     package let purpose: KeyPurpose?
     package let loginHostEdit: LoginHostEdit?
@@ -97,12 +108,13 @@ package struct Control: Codable, Sendable {
     package let requestID: UUID?
 
     package init(_ op: Operation, token: String, sealedPIN: Data? = nil,
-                 loginSettings: LoginSettings? = nil, purpose: KeyPurpose? = nil,
+                 gitSettings: GitSettings? = nil, loginSettings: LoginSettings? = nil, purpose: KeyPurpose? = nil,
                  loginHostEdit: LoginHostEdit? = nil, gitAppEdit: GitAppEdit? = nil,
                  bindings: KeyBindings? = nil, requestID: UUID? = nil) {
         self.op = op
         self.token = token
         self.sealedPIN = sealedPIN
+        self.gitSettings = gitSettings
         self.loginSettings = loginSettings
         self.purpose = purpose
         self.loginHostEdit = loginHostEdit

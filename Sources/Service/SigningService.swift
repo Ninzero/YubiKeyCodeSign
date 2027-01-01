@@ -23,7 +23,7 @@ final class SigningService {
     private let instanceLock: Int32
     private let git = GitSigningConfiguration()
     private let executable: URL
-    private var gitEnabled: Bool
+    private var gitSettings = GitSettings()
     private var gitError: String?
     private let usb = USBMonitor.shared
     private var pair: Pairing?
@@ -66,11 +66,10 @@ final class SigningService {
     private var deferredChecks: Set<KeyPurpose> = []
     private var consoleGeneration = UUID()
 
-    init(parent: pid_t, trust: DeviceTrust, executable: URL, gitEnabled: Bool) throws {
+    init(parent: pid_t, trust: DeviceTrust, executable: URL) throws {
         self.parent = parent
         self.trust = trust
         self.executable = executable
-        self.gitEnabled = gitEnabled
         runtime = SigningHistory.current.runtime
         pairFile = SigningHistory.current.directory.appendingPathComponent("paired-device.json")
         pair = Pairing.load(from: pairFile)
@@ -136,10 +135,14 @@ final class SigningService {
         if let session = editSession(consoleUnlocked: unlocked) {
             status.editor = LoginHostEdit(session: session, text: loginHosts?.text ?? "", scope: loginHosts?.scope ?? .listed)
         }
-        if status.ready && !unlocked && bindings.login?.allowsLockedUse(for: .login, allowLockedLogin: loginSettings.allowLocked) != true {
+        if status.ready && !unlocked && !allowsLockedUse(.login) {
             status.phase = .paused
         }
         return status
+    }
+
+    private func allowsLockedUse(_ purpose: KeyPurpose) -> Bool {
+        bindings[purpose]?.allowsLockedUse(for: purpose, git: gitSettings, login: loginSettings) == true
     }
 
     private func requireAttachment(_ expected: String, signing access: PurposeSession? = nil, editing session: UUID? = nil) throws {
@@ -149,7 +152,7 @@ final class SigningService {
                   access.status?.pairedKey == binding.key, binding.pin != .once || once != nil else {
                 throw CancellationError()
             }
-            if !USBMonitor.consoleUnlocked && !binding.allowsLockedUse(for: access.purpose, allowLockedLogin: loginSettings.allowLocked) {
+            if !USBMonitor.consoleUnlocked && !allowsLockedUse(access.purpose) {
                 throw CancellationError()
             }
         }
@@ -164,7 +167,7 @@ final class SigningService {
 
     private func updateGit() {
         do {
-            if gitEnabled, gitServer != nil {
+            if gitSettings.enabled, gitServer != nil {
                 let bin = executable.deletingLastPathComponent()
                 try git.activate(helper: bin.appendingPathComponent("git-ssh-sign"), holding: instanceLock)
             } else {
@@ -310,10 +313,14 @@ final class SigningService {
             loginSettings = settings
             preferenceChanged(.login, offerPIN: enabling)
             return
-        case .enableGit, .disableGit:
-            let enabling = !gitEnabled && command.op == .enableGit
-            gitEnabled = command.op == .enableGit
-            preferenceChanged(.git, offerPIN: enabling)
+        case .configureGit:
+            guard let settings = command.gitSettings else { return }
+            let previous = gitSettings
+            gitSettings = settings
+            // A lock-only change takes effect on each request without restarting the agent.
+            // Sending the same settings again explicitly retries a failed Git configuration.
+            if previous.enabled == settings.enabled && previous.allowLocked != settings.allowLocked { return }
+            preferenceChanged(.git, offerPIN: !previous.enabled && settings.enabled)
             return
         case .refresh:
             nextScan = .now
@@ -359,7 +366,7 @@ final class SigningService {
         case .setLoginHosts:
             guard let edit = command.loginHostEdit, let key = loginSession.status?.pairedKey else { return }
             await saveLoginHosts(edit, key: key, token: command.token, access: loginSession)
-        case .pause, .revokePIN, .refresh, .enableGit, .disableGit, .configureLogin, .setGitApps: break
+        case .pause, .revokePIN, .refresh, .configureGit, .configureLogin, .setGitApps: break
         }
     }
 
@@ -457,7 +464,7 @@ final class SigningService {
     }
 
     private func session(for purpose: KeyPurpose) -> PurposeSession { purpose == .git ? gitSession : loginSession }
-    private func enabled(_ purpose: KeyPurpose) -> Bool { purpose == .git ? gitEnabled : loginSettings.enabled }
+    private func enabled(_ purpose: KeyPurpose) -> Bool { purpose == .git ? gitSettings.enabled : loginSettings.enabled }
 
     private func preferenceChanged(_ purpose: KeyPurpose, offerPIN: Bool) {
         if onceTask?.purpose == purpose { cancelOncePrompt() }
@@ -716,7 +723,7 @@ final class SigningService {
         let generation = consoleGeneration
         func check() throws {
             try requireAttachment(expected, signing: access, editing: session)
-            if session != nil || !binding.allowsLockedUse(for: access.purpose, allowLockedLogin: loginSettings.allowLocked) {
+            if session != nil || !allowsLockedUse(access.purpose) {
                 try requireConsole(generation)
             }
         }

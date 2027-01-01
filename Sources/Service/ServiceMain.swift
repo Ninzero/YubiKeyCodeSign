@@ -52,11 +52,10 @@ enum ServiceMain {
                 SigningService.emit(inspection)
                 return
             }
-            let gitEnabled = args.count == 4 && args.last == "--manage-git"
-            guard (args.count == 3 || gitEnabled), args[1] == "--parent", let parent = pid_t(args[2]), parent == getppid() else {
+            guard args.count == 3, args[1] == "--parent", let parent = pid_t(args[2]), parent == getppid() else {
                 throw ServiceError("需要从菜单栏程序启动。")
             }
-            let service = try SigningService(parent: parent, trust: trust, executable: executable, gitEnabled: gitEnabled)
+            let service = try SigningService(parent: parent, trust: trust, executable: executable)
             let monitor = Task {
                 while !Task.isCancelled {
                     await service.scan()

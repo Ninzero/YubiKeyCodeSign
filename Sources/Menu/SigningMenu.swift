@@ -67,11 +67,11 @@ extension ServiceStatus {
         return pinAuthorization == .idle && offersPIN
     }
 
-    func gitSummary(enabled: Bool) -> String {
+    func gitSummary(enabled: Bool, allowLocked: Bool = true) -> String {
         if gitError != nil { return "配置异常" }
         if git?.pairedKey != nil && !enabled { return "正在停止接管" }
         guard enabled else { return "未接管" }
-        if !consoleUnlocked, git?.pairedKey != nil, bindings.git?.pin == .always { return "锁屏已暂停" }
+        if !consoleUnlocked, git?.pairedKey != nil, !allowLocked || bindings.git?.pin == .always { return "锁屏已暂停" }
         if git?.pairedKey != nil, let gitApps, gitApps.forwardsAll {
             return gitApps.error == nil ? "待添加应用" : "白名单异常"
         }

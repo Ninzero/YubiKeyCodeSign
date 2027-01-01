@@ -430,15 +430,74 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(status.bindings.git?.pin, .always)
     }
 
-    func testOnlyAlreadyAuthorizedNoninteractivePINPoliciesAllowLockedUse() throws {
+    func testGitLockPreferencePreservesExistingUsersAndSurvivesDisablingGit() throws {
+        let domain = "YubiKeyCodeSignTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let initial = GitSettings(defaults: defaults)
+        XCTAssertFalse(initial.enabled)
+        XCTAssertTrue(initial.allowLocked)
+        XCTAssertEqual(initial.allowLocked, LoginSettings().allowLocked)
+
+        defaults.set(true, forKey: "manageGitSigning")
+        var settings = GitSettings(defaults: defaults)
+        XCTAssertTrue(settings.enabled)
+        XCTAssertTrue(settings.allowLocked)
+        settings.allowLocked = false
+        settings.save(to: defaults)
+        XCTAssertEqual(GitSettings(defaults: defaults), settings)
+        settings.enabled = false
+        settings.save(to: defaults)
+        settings = GitSettings(defaults: defaults)
+        XCTAssertFalse(settings.enabled)
+        XCTAssertFalse(settings.allowLocked)
+        settings.enabled = true
+        let command = Control(.configureGit, token: "", gitSettings: settings)
+        let decoded = try JSONDecoder().decode(Control.self, from: JSONEncoder().encode(command))
+        XCTAssertEqual(decoded.gitSettings, GitSettings(enabled: true, allowLocked: false))
+        XCTAssertNil(decoded.loginSettings)
+    }
+
+    @MainActor func testGitLockSwitchRejectsChangesAfterLockOrDeviceChange() throws {
+        let model = SigningModel()
+        func emit(_ token: String, unlocked: Bool) throws {
+            let status = ServiceStatus("ready", token: token, message: "", consoleUnlocked: unlocked)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        try emit("A", unlocked: true)
+        let page = PanelPageView(model: model, page: .git, surface: .popover)
+        var changes: [GitSettings] = []
+        let switches = page.preferenceBinding(\.gitSettings) { changes.append($0) }
+        var next = model.gitSettings
+        next.allowLocked.toggle()
+        switches.allowLocked.wrappedValue = next.allowLocked
+        XCTAssertEqual(changes, [next])
+        try emit("A", unlocked: false)
+        switches.allowLocked.wrappedValue = next.allowLocked
+        try emit("B", unlocked: true)
+        switches.allowLocked.wrappedValue = next.allowLocked
+        XCTAssertEqual(changes, [next])
+    }
+
+    func testSharedKeyHonorsIndependentLockPreferencesAndPINPolicy() throws {
         for policy in PINPolicy.allCases {
             let key = try binding(.authentication, pin: policy)
-            let locked = ServiceStatus("ready", message: "", git: .paired(key.key), bindings: KeyBindings(git: key),
-                                       consoleUnlocked: false)
-            XCTAssertEqual(locked.gitSummary(enabled: true), policy == .always ? "锁屏已暂停" : "已接管")
-            for allow in [false, true] {
-                XCTAssertEqual(key.allowsLockedUse(for: .git, allowLockedLogin: allow), policy != .always)
-                XCTAssertEqual(key.allowsLockedUse(for: .login, allowLockedLogin: allow), policy != .always && allow)
+            let bindings = KeyBindings(git: key, login: key)
+            let locked = ServiceStatus("ready", message: "", git: .paired(key.key), ssh: .paired(key.key),
+                                       bindings: bindings, consoleUnlocked: false)
+            let unlocked = ServiceStatus("ready", message: "", git: .paired(key.key), bindings: bindings)
+            for allowGit in [false, true] {
+                let git = GitSettings(enabled: true, allowLocked: allowGit)
+                let canSign = allowGit && policy != .always
+                XCTAssertEqual(locked.gitSummary(enabled: true, allowLocked: allowGit), canSign ? "已接管" : "锁屏已暂停")
+                XCTAssertEqual(unlocked.gitSummary(enabled: true, allowLocked: allowGit), "已接管")
+                for allowLogin in [false, true] {
+                    var login = LoginSettings()
+                    login.enabled = true
+                    login.allowLocked = allowLogin
+                    XCTAssertEqual(key.allowsLockedUse(for: .git, git: git, login: login), canSign)
+                    XCTAssertEqual(key.allowsLockedUse(for: .login, git: git, login: login), allowLogin && policy != .always)
+                }
             }
         }
     }
@@ -492,7 +551,7 @@ final class MenuTests: XCTestCase {
         try emit(.paired(key.key), .paired(key.key), .authorized)
         XCTAssertEqual(model.status.deviceAction, .revoke)
         XCTAssertTrue(model.status.canPerformDeviceAction)
-        let gitPreference = model.managesGit
+        let gitPreference = model.gitSettings
         let sshPreference = model.sshSettings
         try emit(.paused, .paired(key.key), .authorized)
         XCTAssertEqual(model.status.pauseOperation(for: .git, enabled: true), .resume)
@@ -510,7 +569,7 @@ final class MenuTests: XCTestCase {
         try emit(.needsPIN, .paused, .idle)
         XCTAssertEqual(model.status.gitSummary(enabled: true), "待输入 PIN")
         XCTAssertEqual(model.status.sshSummary(enabled: true), "已暂停")
-        XCTAssertEqual(model.managesGit, gitPreference)
+        XCTAssertEqual(model.gitSettings, gitPreference)
         XCTAssertEqual(model.sshSettings, sshPreference)
     }
 
