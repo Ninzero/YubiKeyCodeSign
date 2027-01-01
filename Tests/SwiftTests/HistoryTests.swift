@@ -104,6 +104,32 @@ final class HistoryTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testGitSigningAppReplacesTheActionInASingleRow() throws {
+        _ = NSApplication.shared
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        store.record(.signed, requested: nil, active: nil)
+        store.record(.signed, requested: nil, active: nil, application: "Orca Agents")
+        let items = store.recent().map(HistoryItem.init(git:))
+        let legacy = try XCTUnwrap(items.first)
+        let named = try XCTUnwrap(items.last)
+        XCTAssertEqual(legacy.title, SigningReason.signed.action)
+        XCTAssertNil(legacy.iconLabel)
+        XCTAssertEqual(named.title, "Orca Agents")
+        XCTAssertEqual(named.iconLabel, SigningReason.signed.action)
+        XCTAssertNil(named.status)
+        XCTAssertNil(named.reason)
+        XCTAssertNil(named.note)
+
+        func height(_ item: HistoryItem) -> CGFloat {
+            let view = HistoryList(items: [item]).frame(width: 318).fixedSize(horizontal: false, vertical: true)
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+        XCTAssertEqual(height(named), height(legacy), accuracy: 0.5)
+    }
+
     func testGitSummaryKeepsDiagnosticsOutOfSuccessfulRows() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }

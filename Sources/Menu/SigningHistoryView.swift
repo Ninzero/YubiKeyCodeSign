@@ -25,7 +25,7 @@ struct HistoryItem: Hashable {
     let outcome: SigningOutcome
     let title: String
     let status: String?
-    let application: String?
+    let iconLabel: String?
     let reason: String?
     let note: String?
     let fingerprints: [Fingerprint]
@@ -33,13 +33,15 @@ struct HistoryItem: Hashable {
     init(git event: SigningEvent) {
         time = event.time
         outcome = event.reason.outcome
-        title = event.reason.action
-        application = event.application
+        title = event.application ?? event.reason.action
+        // With an app name as the title, only the icon conveys the result.
+        iconLabel = event.application == nil ? nil : event.reason.action
         status = nil
         reason = switch event.reason {
         case .signed: nil
         case .hardwareFailed: "YubiKey 签名已取消或未完成"
         case .keyMismatch: "Git 与 YubiKey 的公钥不匹配"
+        case .appNotAllowed: "来源应用不在白名单中"
         case .agentUnreachable: "无法连接 YubiKey 签名服务"
         case .unreadableKey: "无法读取 Git 请求的公钥"
         case .unsupportedRequest: "不支持本次签名请求的参数"
@@ -66,7 +68,7 @@ struct HistoryItem: Hashable {
         time = event.time
         outcome = event.outcome
         title = event.target
-        application = nil
+        iconLabel = nil
         status = switch outcome {
         case .signed: "已签名"
         case .failed: "签名失败"
@@ -183,7 +185,7 @@ private struct HistoryRow: View {
     let toggle: () -> Void
 
     private var headerAnimation: Animation? {
-        guard item.status != nil, !reduceMotion else { return nil }
+        guard !reduceMotion else { return nil }
         // A zero-duration reset also stops an in-flight slide if the row is closed early.
         return expanded ? .easeOut(duration: 0.14) : .linear(duration: 0)
     }
@@ -204,7 +206,9 @@ private struct HistoryRow: View {
             case .failed: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
             }
         }
-        .font(.system(size: 15)).frame(width: 16).accessibilityHidden(true)
+        .font(.system(size: 15)).frame(width: 16)
+        .accessibilityLabel(item.iconLabel ?? "")
+        .accessibilityHidden(item.iconLabel == nil)
     }
 
     var body: some View {
@@ -215,7 +219,7 @@ private struct HistoryRow: View {
                         icon
                         Text(item.title).fontWeight(.medium)
                             .contentTransition(.identity)
-                            .lineLimit(expanded && item.status != nil ? nil : 1).truncationMode(.middle)
+                            .lineLimit(expanded ? nil : 1).truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .clipped()
@@ -231,10 +235,6 @@ private struct HistoryRow: View {
                             .rotationEffect(.degrees(expanded ? 90 : 0)).accessibilityHidden(true)
                     }
                     .animation(headerAnimation, value: expanded)
-                    if let application = item.application, !expanded {
-                        Text(application).font(.callout).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle).padding(.leading, 24)
-                    }
                     if let reason = item.reason {
                         Text(reason).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true).padding(.leading, 24)
@@ -261,7 +261,6 @@ private struct HistoryRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.time, format: Date.FormatStyle.historyTime(locale: locale, date: .abbreviated))
                 .foregroundStyle(.secondary)
-            if let application = item.application { Text("来源应用 · \(application)") }
             if let note = item.note { Text(note).foregroundStyle(.secondary) }
             ForEach(item.fingerprints, id: \.label) { fingerprint in
                 ClipboardButton(value: fingerprint.value) { copied in

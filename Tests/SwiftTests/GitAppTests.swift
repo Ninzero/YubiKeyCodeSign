@@ -114,7 +114,11 @@ final class GitAppTests: XCTestCase {
             let event = try XCTUnwrap(box.history.recent().last)
             XCTAssertEqual(event.reason, reason)
             XCTAssertEqual(event.application, name)
-            XCTAssertEqual(HistoryItem(git: event).application, name)
+            let item = HistoryItem(git: event)
+            XCTAssertEqual(item.title, name ?? reason.action)
+            if reason == .appNotAllowed {
+                XCTAssertEqual(item.reason, "来源应用不在白名单中")
+            }
         }
         func diagnose() throws -> String {
             let result = try runCommand(client.appendingPathComponent("Contents/MacOS/GitClient").path,
