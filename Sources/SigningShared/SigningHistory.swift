@@ -8,13 +8,14 @@ package enum SigningOutcome: String, Codable, Sendable {
 package enum SigningReason: String, Codable {
     case signed, hardwareFailed, keyMismatch, noSession, unsafeRuntime, unreadableKey, agentUnreachable, agentRefused
     case unsupportedRequest, inputUnavailable, signatureExists, outputFailed, fallbackUnavailable, retryOriginal
+    case appNotAllowed, unknownApp
 
     package var outcome: SigningOutcome {
         switch self {
         case .signed: .signed
         case .hardwareFailed, .outputFailed, .fallbackUnavailable, .retryOriginal: .failed
         case .keyMismatch, .noSession, .unsafeRuntime, .unreadableKey, .agentUnreachable, .agentRefused,
-             .unsupportedRequest, .inputUnavailable, .signatureExists: .fallback
+             .unsupportedRequest, .inputUnavailable, .signatureExists, .appNotAllowed, .unknownApp: .fallback
         }
     }
 
@@ -36,6 +37,8 @@ package enum SigningReason: String, Codable {
         case .unreadableKey: return "无法从 Git 提供的签名密钥读取 SSH 公钥"
         case .agentUnreachable: return "当前进程无法连接 YubiKey 签名 socket"
         case .agentRefused: return "签名服务未列出请求的公钥"
+        case .appNotAllowed: return "来源应用不在白名单中或代码签名已变化"
+        case .unknownApp: return "无法确认 Git 签名的来源应用"
         case .unsupportedRequest: return "该签名请求超出 YubiKey Helper 支持的参数范围"
         case .inputUnavailable: return "无法读取待签名文件"
         case .signatureExists: return "目标签名文件已存在"
@@ -51,9 +54,11 @@ package struct SigningEvent: Codable, Equatable {
     package let reason: SigningReason
     package let requested: String?
     package let active: String?
+    package let application: String?
 
     package var description: String {
         var line = "\(time.formatted(date: .abbreviated, time: .standard))  \(reason.action) · \(reason.explanation)"
+        if let application { line += "\n  来源  " + application }
         if let requested { line += "\n  Git  \(requested)" }
         if let active { line += "\n  PIV  \(active)" }
         return line
@@ -94,8 +99,8 @@ package struct SigningHistory: Sendable {
         return Self.merge(legacy, with: Self.read(gitFile) ?? [])
     }
 
-    package func record(_ reason: SigningReason, requested: String?, active: String?) {
-        let event = SigningEvent(time: Date(), reason: reason, requested: requested, active: active)
+    package func record(_ reason: SigningReason, requested: String?, active: String?, application: String? = nil) {
+        let event = SigningEvent(time: Date(), reason: reason, requested: requested, active: active, application: application)
         // Success on stdout is an SSH signature. Diagnostic output must stay separate.
         if ProcessInfo.processInfo.environment["YKSIGN_TRACE"] == "1" {
             try? FileHandle.standardError.write(contentsOf: Data(("YubiKeyCodeSign  " + event.description + "\n").utf8))
@@ -181,18 +186,23 @@ package struct SigningHistory: Sendable {
 
     private func write<Event: Encodable>(_ events: [Event], to url: URL) -> Bool {
         guard let data = try? JSONEncoder().encode(events), data.count <= Self.maxBytes else { return false }
+        do {
+            try Self.writePrivateFile(data, to: url)
+            return true
+        } catch { return false } // Signing does not depend on diagnostic storage.
+    }
+
+    package static func writePrivateFile(_ data: Data, to url: URL) throws {
         // mkstemp creates a 0600 file. Readers see either complete version.
-        var name = Array(directory.appendingPathComponent(".history.XXXXXXXX").path.utf8CString)
+        var name = Array(url.deletingLastPathComponent().appendingPathComponent(".yksign.XXXXXXXX").path.utf8CString)
         let temp = mkstemp(&name)
-        guard temp >= 0 else { return false }
+        guard temp >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let file = FileHandle(fileDescriptor: temp, closeOnDealloc: true)
         let path = name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         defer { unlink(path) }
-        do {
-            try file.write(contentsOf: data)
-            try file.close()
-            return rename(path, url.path) == 0
-        } catch { return false } // Signing does not depend on diagnostic storage.
+        try file.write(contentsOf: data)
+        try file.close()
+        guard rename(path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }
 

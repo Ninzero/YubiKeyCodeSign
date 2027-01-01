@@ -14,6 +14,16 @@ extension ServiceStatus {
         guard consoleUnlocked, token == command.token, !token.isEmpty else { return false }
         switch command.op {
         case .pair: return state == "candidate" && certificate != nil
+        case .setGitApps:
+            guard let gitApps, !savingBindings, let edit = command.gitAppEdit else { return false }
+            switch edit {
+            case .enable(let enabled): return gitApps.enabled != enabled
+            case .update(let removing, let adding):
+                let current = Set(gitApps.apps.map(\.id))
+                return (!removing.isEmpty || !adding.isEmpty) && removing.isSubset(of: current)
+                    && current.subtracting(removing).isDisjoint(with: adding.keys)
+                    && adding.values.allSatisfy { $0.hasPrefix("/") && $0.utf8.count <= 4096 }
+            }
         case .setLoginHosts:
             guard let edit = command.loginHostEdit, let key = bindings.login else { return false }
             return state == "ready" && login?.editor?.session == edit.session && ssh?.pairedKey == key.key
@@ -35,6 +45,12 @@ extension ServiceStatus {
             return "允许替换绑定了免 PIN 密钥的 YubiKey"
         case .setLoginHosts where bindings.login?.pin == .never:
             return "允许为免 PIN 登录密钥更新 SSH 服务器白名单"
+        case .setGitApps where bindings.git?.pin == .never:
+            switch command.gitAppEdit {
+            case .update(_, let adding) where adding.isEmpty: return nil
+            case .update, .enable(false): return "允许更多应用使用免 PIN 的 Git 签名密钥"
+            default: return nil
+            }
         case .bind:
             guard let next = command.bindings else { return nil }
             for purpose in KeyPurpose.allCases where bindings[purpose] != next[purpose] {

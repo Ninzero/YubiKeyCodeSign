@@ -140,8 +140,14 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(ssh.path, [.ssh, .sshKey, .hosts])
             let git = try reopen()
             git.push(.git)
+            git.push(.gitApps)
             git.detach()
             XCTAssertEqual(menu.windows.count, 2)
+            let apps = try XCTUnwrap(menu.windows[.git]?.contentViewController as? MenuPageController)
+            XCTAssertEqual(apps.path, [.git, .gitApps])
+            XCTAssertEqual(apps.page.title, "指定应用")
+            apps.back()
+            XCTAssertEqual(apps.page, .git)
             XCTAssertEqual(ssh.page, .hosts)
             try reopen().push(.ssh)
             XCTAssertIdentical(menu.windows[.ssh], window)
@@ -538,6 +544,73 @@ final class MenuTests: XCTestCase {
         let locked = ServiceStatus("ready", token: "A", message: "", ssh: .paired(never.key), login: login,
                                    bindings: both, consoleUnlocked: false)
         XCTAssertFalse(locked.canApply(save))
+    }
+
+    @MainActor func testGitAppEditorWorksWithoutDeviceAndClosesOnLock() throws {
+        let application = NSApplication.shared
+        let model = SigningModel()
+        let apps = GitAppStatus(enabled: true, apps: [.init(id: "com.apple.Terminal", name: "Terminal")])
+        let never = try binding(.signature, pin: .never)
+        func update(unlocked: Bool) throws {
+            let status = ServiceStatus("absent", token: "A", message: "等待插入", gitApps: apps,
+                                       bindings: KeyBindings(git: never), consoleUnlocked: unlocked)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        try update(unlocked: true)
+        XCTAssertTrue(model.canEditGitApps)
+        let add = Control(.setGitApps, token: "A", gitAppEdit: .update(removing: [], adding: ["test": "/Applications/Test.app"]))
+        let remove = Control(.setGitApps, token: "A", gitAppEdit: .update(removing: ["com.apple.Terminal"], adding: [:]))
+        let replacement = Control(.setGitApps, token: "A", gitAppEdit: .update(
+            removing: ["com.apple.Terminal"], adding: ["com.apple.Terminal": "/System/Applications/Utilities/Terminal.app"]))
+        let disable = Control(.setGitApps, token: "A", gitAppEdit: .enable(false))
+        for edit in [add, remove, replacement, disable] {
+            let command = try JSONDecoder().decode(Control.self, from: JSONEncoder().encode(edit))
+            XCTAssertTrue(model.status.canApply(command))
+        }
+        XCTAssertFalse(model.status.canApply(Control(.setGitApps, token: "stale", gitAppEdit: .enable(false))))
+        XCTAssertFalse(model.status.canApply(Control(.setGitApps, token: "A", gitAppEdit: .update(removing: ["missing"], adding: [:]))))
+        XCTAssertFalse(model.status.canApply(Control(.setGitApps, token: "A", gitAppEdit: .update(removing: [], adding: [:]))))
+        XCTAssertNotNil(model.status.ownerAuthenticationReason(for: add))
+        XCTAssertNotNil(model.status.ownerAuthenticationReason(for: replacement))
+        XCTAssertNotNil(model.status.ownerAuthenticationReason(for: disable))
+        XCTAssertNil(model.status.ownerAuthenticationReason(for: remove))
+        model.editGitApps()
+        model.editGitApps()
+        let editors = application.windows.filter { $0.title == "Git 签名应用白名单" && $0.isVisible }
+        XCTAssertEqual(editors.count, 1)
+        try update(unlocked: false)
+        XCTAssertFalse(model.status.canApply(add))
+        XCTAssertFalse(model.canEditGitApps)
+        XCTAssertFalse(editors.contains(where: \.isVisible))
+    }
+
+    func testGitApplicationEntryDescribesTheActiveScope() {
+        let apps = (1...3).map { GitAppStatus.App(id: "test.\($0)", name: "Client \($0)") }
+        let off = GitAppStatus(enabled: false, apps: apps)
+        XCTAssertEqual(off.scopeSummary, "全部应用")
+        XCTAssertTrue(off.scopeDescription.contains("暂不生效"))
+        XCTAssertFalse(off.forwardsAll)
+        let on = GitAppStatus(enabled: true, apps: apps)
+        XCTAssertEqual(on.scopeSummary, "仅 3 个")
+        XCTAssertTrue(on.scopeDescription.contains("来源不明"))
+        XCTAssertFalse(on.forwardsAll)
+        let empty = GitAppStatus(enabled: true, apps: [])
+        XCTAssertEqual(empty.scopeSummary, "全部转交")
+        XCTAssertTrue(empty.scopeDescription.contains("名单为空"))
+        XCTAssertTrue(empty.forwardsAll)
+        XCTAssertEqual(GitAppStatus(enabled: false, apps: []).scopeSummary, "全部应用")
+    }
+
+    func testEmptyEnabledAppListDoesNotAdvertiseHardwareSigning() {
+        let empty = GitAppStatus(enabled: true, apps: [])
+        let status = ServiceStatus("ready", message: "", git: .paired(Data([1])), gitApps: empty)
+        XCTAssertEqual(status.gitSummary(enabled: true), "待添加应用")
+        XCTAssertTrue(status.needsAttention(.git))
+        XCTAssertEqual(status.gitSummary(enabled: false), "正在停止接管")
+        let unrestricted = ServiceStatus("ready", message: "", git: .paired(Data([1])),
+                                         gitApps: GitAppStatus(enabled: false, apps: []))
+        XCTAssertEqual(unrestricted.gitSummary(enabled: true), "已接管")
+        XCTAssertFalse(unrestricted.needsAttention(.git))
     }
 
     @MainActor func testMissingSlotIsDistinctFromUnreadableKeyAndUnrelatedErrors() {

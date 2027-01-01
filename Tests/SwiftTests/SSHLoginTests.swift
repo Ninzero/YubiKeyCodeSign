@@ -424,7 +424,7 @@ final class SSHLoginTests: XCTestCase {
         let fp = LoginSettings.fingerprint(f.key)
         let hosts = try LoginHostList("example")
         let route = hosts.routes[0].id
-        let parent = try XCTUnwrap(LoginProcess(pid: getppid()))
+        let parent = try XCTUnwrap(AgentProcess(pid: getppid()))
         let agent = await LoginAgent(runtime: root, clientPath: parent.path)
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
         try await agent.start(key: f.key, hosts: hosts, available: { true }, probeRejected: { _ in

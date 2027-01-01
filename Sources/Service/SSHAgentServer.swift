@@ -60,6 +60,10 @@ final class SSHAgentServer {
         guard !source.isCancelled else { return }
         source.cancel()
         unlink(path)
+        disconnectClients()
+    }
+
+    func disconnectClients() {
         for client in Array(clients.values) { client.stop() }
     }
 }

@@ -1,6 +1,22 @@
 import AppKit
 import SigningShared
 
+extension GitAppStatus {
+    var forwardsAll: Bool { enabled && apps.isEmpty }
+
+    var scopeSummary: String {
+        guard enabled else { return "全部应用" }
+        return apps.isEmpty ? "全部转交" : "仅 \(apps.count) 个"
+    }
+
+    var scopeDescription: String {
+        if !enabled {
+            return apps.isEmpty ? "当前允许所有应用，可以先添加应用再开启限制。" : "当前允许所有应用。已保存的名单暂不生效。"
+        }
+        return apps.isEmpty ? "名单为空，所有请求都会转交原 SSH 签名程序。" : "其他应用和来源不明的请求沿用原 SSH 签名程序。"
+    }
+}
+
 extension ServiceStatus {
     var keySymbolName: String {
         state == "ready" && pinAuthorization == .authorized ? "key.fill" : "key"
@@ -56,6 +72,9 @@ extension ServiceStatus {
         if git?.pairedKey != nil && !enabled { return "正在停止接管" }
         guard enabled else { return "未接管" }
         if !consoleUnlocked, git?.pairedKey != nil, bindings.git?.pin == .always { return "锁屏已暂停" }
+        if git?.pairedKey != nil, let gitApps, gitApps.forwardsAll {
+            return gitApps.error == nil ? "待添加应用" : "白名单异常"
+        }
         return slotSummary(.git) ?? "已接管"
     }
 
@@ -77,7 +96,9 @@ extension ServiceStatus {
         case .unbound, .needsPIN, .keyError, .failed: return true
         default: break
         }
-        guard purpose == .login else { return false }
+        if purpose == .git {
+            return git?.pairedKey != nil && gitApps?.forwardsAll == true
+        }
         switch login?.phase {
         case .confirmHosts, .noHosts, .failed: return true
         default: return false

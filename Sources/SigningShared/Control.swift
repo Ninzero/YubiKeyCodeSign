@@ -83,7 +83,7 @@ package struct Control: Codable, Sendable {
     package static let maxFrame = 8192 // Includes up to 16 hostnames and JSON framing.
     package enum Operation: String, Codable, Sendable {
         case pair, pause, resume, refresh, enableGit, disableGit
-        case configureLogin, refreshKey, setLoginHosts, scanSlots, bind
+        case configureLogin, refreshKey, setLoginHosts, setGitApps, scanSlots, bind
         case authorize, revokePIN, providePIN, cancelInteraction
     }
     package let op: Operation
@@ -92,18 +92,21 @@ package struct Control: Codable, Sendable {
     package let loginSettings: LoginSettings?
     package let purpose: KeyPurpose?
     package let loginHostEdit: LoginHostEdit?
+    package let gitAppEdit: GitAppEdit?
     package let bindings: KeyBindings?
     package let requestID: UUID?
 
     package init(_ op: Operation, token: String, sealedPIN: Data? = nil,
                  loginSettings: LoginSettings? = nil, purpose: KeyPurpose? = nil,
-                 loginHostEdit: LoginHostEdit? = nil, bindings: KeyBindings? = nil, requestID: UUID? = nil) {
+                 loginHostEdit: LoginHostEdit? = nil, gitAppEdit: GitAppEdit? = nil,
+                 bindings: KeyBindings? = nil, requestID: UUID? = nil) {
         self.op = op
         self.token = token
         self.sealedPIN = sealedPIN
         self.loginSettings = loginSettings
         self.purpose = purpose
         self.loginHostEdit = loginHostEdit
+        self.gitAppEdit = gitAppEdit
         self.bindings = bindings
         self.requestID = requestID
     }
@@ -119,6 +122,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
     package let certificate: String?
     package let git: SlotStatus?
     package var gitError: String?
+    package let gitApps: GitAppStatus?
     package let ssh: SlotStatus?
     package let login: LoginStatus?
     package let bindings: KeyBindings
@@ -135,7 +139,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
 
     package init(_ state: String, token: String = "", message: String, paired: Bool = false,
                  deviceType: String? = nil, serial: UInt? = nil, certificate: String? = nil,
-                 git: SlotStatus? = nil, gitError: String? = nil,
+                 git: SlotStatus? = nil, gitError: String? = nil, gitApps: GitAppStatus? = nil,
                  ssh: SlotStatus? = nil, login: LoginStatus? = nil, bindings: KeyBindings = .init(),
                  slots: [SlotInfo] = [], scanning: Bool = false, inventoryID: UUID? = nil,
                  bindingError: String? = nil, savingBindings: Bool = false, consoleUnlocked: Bool = true,
@@ -149,6 +153,7 @@ package struct ServiceStatus: Codable, Equatable, Sendable {
         self.certificate = certificate
         self.git = git
         self.gitError = gitError
+        self.gitApps = gitApps
         self.ssh = ssh
         self.login = login
         self.bindings = bindings

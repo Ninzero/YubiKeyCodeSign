@@ -159,7 +159,7 @@ final class SSHAlgorithmTests: XCTestCase {
             try signer.sign(message, signer.key.algorithm.defaultScheme)
         }
         XCTAssertEqual(try LoginHostFile.load(from: file, key: key), .active(hosts))
-        let parent = try XCTUnwrap(LoginProcess(pid: getppid()))
+        let parent = try XCTUnwrap(AgentProcess(pid: getppid()))
         let agent = await LoginAgent(runtime: root, clientPath: parent.path)
         try await agent.start(key: key, hosts: hosts, available: { true }) { _ in
             XCTFail("The readiness probe must never sign")

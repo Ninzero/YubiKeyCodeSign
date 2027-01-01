@@ -25,6 +25,7 @@ struct HistoryItem: Hashable {
     let outcome: SigningOutcome
     let title: String
     let status: String?
+    let application: String?
     let reason: String?
     let note: String?
     let fingerprints: [Fingerprint]
@@ -33,6 +34,7 @@ struct HistoryItem: Hashable {
         time = event.time
         outcome = event.reason.outcome
         title = event.reason.action
+        application = event.application
         status = nil
         reason = switch event.reason {
         case .signed: nil
@@ -64,6 +66,7 @@ struct HistoryItem: Hashable {
         time = event.time
         outcome = event.outcome
         title = event.target
+        application = nil
         status = switch outcome {
         case .signed: "已签名"
         case .failed: "签名失败"
@@ -228,6 +231,10 @@ private struct HistoryRow: View {
                             .rotationEffect(.degrees(expanded ? 90 : 0)).accessibilityHidden(true)
                     }
                     .animation(headerAnimation, value: expanded)
+                    if let application = item.application, !expanded {
+                        Text(application).font(.callout).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).padding(.leading, 24)
+                    }
                     if let reason = item.reason {
                         Text(reason).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true).padding(.leading, 24)
@@ -254,6 +261,7 @@ private struct HistoryRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.time, format: Date.FormatStyle.historyTime(locale: locale, date: .abbreviated))
                 .foregroundStyle(.secondary)
+            if let application = item.application { Text("来源应用 · \(application)") }
             if let note = item.note { Text(note).foregroundStyle(.secondary) }
             ForEach(item.fingerprints, id: \.label) { fingerprint in
                 ClipboardButton(value: fingerprint.value) { copied in

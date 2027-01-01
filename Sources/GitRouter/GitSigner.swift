@@ -93,9 +93,16 @@ private func agentEnvironment(_ runtime: URL) -> [String: String] {
 }
 
 // List identities without requesting a signature, including when diagnosing socket access.
-private func checkAgent(_ runtime: URL, expected: SSHKey?) -> SigningReason? {
+private func checkAgent(_ runtime: URL, expected: SSHKey?, application: inout String?) -> SigningReason? {
     let socket = runtime.appendingPathComponent("agent.sock").path
     guard let response = SSHAgentSocket.identities(at: socket) else { return .agentUnreachable }
+    if let probe = try? JSONDecoder().decode(GitAppProbe.self, from: response) {
+        guard let name = probe.application, !name.isEmpty, name.utf8.count <= 255,
+              name.rangeOfCharacter(from: .controlCharacters) == nil else { return .unknownApp }
+        application = name
+        guard let key = probe.key else { return .appNotAllowed }
+        return key == expected?.blob ? nil : .agentRefused
+    }
     var reader = SSHWire.Reader(bytes: response)
     guard let expected, reader.bytes.popFirst() == 12, let count = reader.word(),
           count <= reader.bytes.count / 8 else { return .agentRefused }
@@ -189,7 +196,12 @@ package enum GitSigner {
         print("接管中的公钥  " + (route.active?.fingerprint ?? "无"))
         if configuredKey == nil && route.issue != .noSession {
             print("需要实际签名请求才能确定路由。")
-        } else if let issue = route.issue ?? checkAgent(runtime, expected: requested) {
+            return
+        }
+        var application: String?
+        let issue = route.issue ?? checkAgent(runtime, expected: requested, application: &application)
+        if let application { print("当前来源应用  " + application) }
+        if let issue {
             if let fallback = try? SSHFallback() {
                 print("预计转交 " + fallback.program + " · " + issue.explanation)
             }
@@ -226,8 +238,10 @@ package enum GitSigner {
             try SSHFallback().run(args)
         }
         let route = HardwareRoute(requested: SSHKey.fromFile(request.key), runtime: runtime)
+        var application: String?
         func record(_ reason: SigningReason) {
-            history.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint)
+            history.record(reason, requested: route.requested?.fingerprint, active: route.active?.fingerprint,
+                           application: application)
         }
         func useFallback(_ reason: SigningReason) throws -> Never {
             record(reason)
@@ -236,7 +250,9 @@ package enum GitSigner {
         }
         // The agent protocol cannot distinguish an explicit refusal, an ambiguous
         // transport error and an expired touch. Only hand off before asking to sign.
-        if let issue = route.issue ?? checkAgent(runtime, expected: route.requested) { try useFallback(issue) }
+        if let issue = route.issue ?? checkAgent(runtime, expected: route.requested, application: &application) {
+            try useFallback(issue)
+        }
         let source: FileHandle
         if let input = request.input {
             if FileManager.default.fileExists(atPath: input + ".sig") { try useFallback(.signatureExists) }

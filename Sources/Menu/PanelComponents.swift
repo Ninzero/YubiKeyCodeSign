@@ -34,6 +34,48 @@ extension PanelPageView {
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
     }
 
+    @ViewBuilder
+    func allowlist<Item, ID: Hashable, Row: View>(
+        _ items: [Item], id: KeyPath<Item, ID>, noun: String, emptyIcon: String, caption: String,
+        @ViewBuilder row: @escaping (Item) -> Row, edit: @escaping () -> Void
+    ) -> some View {
+        if let notice = allowlistNotice { hint(notice) }
+        section {
+            if items.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    VStack(spacing: 8) {
+                        Image(systemName: emptyIcon).font(.system(size: 24))
+                        Text("尚未添加\(noun)")
+                    }
+                    Label("尚未添加\(noun)", systemImage: emptyIcon)
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 0, idealHeight: 116, maxHeight: 116)
+            } else {
+                let rows = LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(items, id: id) { item in
+                        if item[keyPath: id] != items.first?[keyPath: id] {
+                            Divider().padding(.leading, 41)
+                        }
+                        HStack(spacing: 9) { row(item) }
+                            .lineLimit(1).truncationMode(.middle)
+                            .padding(.horizontal, 12).frame(height: 38)
+                    }
+                }
+                if scrollsPage {
+                    rows
+                } else {
+                    ScrollView { rows }
+                        .frame(height: surface == .sectionWindow ? nil : min(CGFloat(items.count) * 39 - 1, 216))
+                }
+            }
+        }
+        Text(caption)
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Button(items.isEmpty ? "添加\(noun)…" : "编辑白名单…", action: edit)
+            .buttonStyle(.borderedProminent)
+    }
+
     func rowLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon).frame(width: 18).accessibilityHidden(true)

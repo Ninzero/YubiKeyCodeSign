@@ -27,12 +27,29 @@ struct PanelPageView: View {
         }
     }
 
+    var allowlistNotice: String? {
+        switch page {
+        case .gitApps: status.gitApps?.error
+        case .hosts: status.login?.phase == .noHosts ? nil : status.sshNotice
+        default: nil
+        }
+    }
+
+    // Keep list actions visible, but allow the whole page to scroll if a warning needs extra room.
+    var scrollsPage: Bool {
+        guard surface == .sectionWindow else { return false }
+        switch page {
+        case .gitHistory, .sshHistory: return false
+        case .gitApps, .hosts: return allowlistNotice != nil
+        default: return true
+        }
+    }
+
     private var layout: some View {
         VStack(alignment: .leading, spacing: 10) {
             if page == .home { deviceHeader }
             else { header }
-            // List pages scroll just their rows, keeping actions and captions visible.
-            if surface == .sectionWindow && ![.gitHistory, .sshHistory, .hosts].contains(page) {
+            if scrollsPage {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) { content }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -49,6 +66,7 @@ struct PanelPageView: View {
         case .home: home
         case .git: gitOverview
         case .gitKey: gitKey
+        case .gitApps: gitApps
         case .ssh: sshOverview
         case .sshKey: sshSetup
         case .hosts: hosts
@@ -212,6 +230,12 @@ struct PanelPageView: View {
         if let notice = gitNotice { hint(notice) }
         section {
             pauseButton(.git, enabled: model.managesGit)
+            Divider()
+            row("管理指定应用", icon: "square.grid.2x2", detail: status.gitApps?.scopeSummary,
+                attention: status.gitApps?.forwardsAll == true || status.gitApps?.error != nil) {
+                navigation?.push(.gitApps)
+            }
+            .disabled(!model.canEditGitApps)
             Divider()
             row("查看签名记录", icon: "clock") { navigation?.push(.gitHistory) }
         }

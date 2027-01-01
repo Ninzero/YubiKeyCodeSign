@@ -3,7 +3,7 @@ import SwiftUI
 
 enum MenuPage: Hashable {
     case home, git, ssh, settings
-    case gitKey, sshKey, hosts, gitHistory, sshHistory
+    case gitKey, sshKey, gitApps, hosts, gitHistory, sshHistory
 
     var title: String {
         switch self {
@@ -13,6 +13,7 @@ enum MenuPage: Hashable {
         case .settings: "通用设置"
         case .gitKey: "签名密钥"
         case .sshKey: "登录密钥"
+        case .gitApps: "指定应用"
         case .hosts: "指定主机"
         case .gitHistory: "Git 签名记录"
         case .sshHistory: "SSH 签名记录"
@@ -21,7 +22,7 @@ enum MenuPage: Hashable {
 
     var section: MenuPage? {
         switch self {
-        case .git, .gitKey, .gitHistory: .git
+        case .git, .gitKey, .gitApps, .gitHistory: .git
         case .ssh, .sshKey, .hosts, .sshHistory: .ssh
         case .home, .settings: nil
         }

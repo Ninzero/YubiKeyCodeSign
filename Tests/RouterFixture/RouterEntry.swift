@@ -5,6 +5,21 @@ import Foundation
 struct RouterEntry {
     static func main() throws {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0])
+        // A signed, temporary .app can exercise a real app → Git → helper chain.
+        if executable.lastPathComponent == "GitClient" {
+            let git = Process()
+            var args = Array(CommandLine.arguments.dropFirst())
+            if args.first == "--launch", args.count > 1 {
+                args.removeFirst()
+                git.executableURL = URL(fileURLWithPath: args.removeFirst())
+            } else {
+                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            }
+            git.arguments = args
+            try git.run()
+            git.waitUntilExit()
+            exit(git.terminationStatus)
+        }
         if executable.lastPathComponent == "fallback" {
             if CommandLine.arguments.contains("sign") {
                 let path = executable.deletingLastPathComponent().appendingPathComponent("fallback.calls").path

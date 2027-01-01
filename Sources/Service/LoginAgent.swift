@@ -2,57 +2,6 @@ import Darwin
 import Foundation
 import SigningShared
 
-/// Identify a local peer without reading its arguments or environment.
-/// Include process creation time so PID reuse cannot inherit a probe.
-struct LoginProcess: Hashable {
-    let pid: pid_t
-    let parent: pid_t
-    let path: String
-    private let seconds: UInt64
-    private let microseconds: UInt64
-
-    init?(pid: pid_t) {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout.size(ofValue: info))
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_uid == getuid(), info.pbi_pid == UInt32(pid),
-              proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        self.pid = pid
-        parent = pid_t(info.pbi_ppid)
-        path = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
-        seconds = info.pbi_start_tvsec
-        microseconds = info.pbi_start_tvusec
-    }
-
-    static func peer(_ fd: Int32) -> Self? {
-        var pid: pid_t = 0
-        var size = socklen_t(MemoryLayout.size(ofValue: pid))
-        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return nil }
-        return Self(pid: pid)
-    }
-}
-
-/// One instance per host and authorization. Match exec replaces its shell
-/// with the probe, making the requesting ssh process its direct parent.
-@MainActor
-private final class LoginGrants {
-    private var pending: [LoginProcess: ContinuousClock.Instant] = [:]
-
-    func issue(to client: LoginProcess) -> Bool {
-        let now = ContinuousClock.now
-        pending = pending.filter { $0.value > now }
-        guard pending.count < 128 || pending[client] != nil else { return false }
-        pending[client] = now.advanced(by: .seconds(60))
-        return true
-    }
-
-    func consume(_ client: LoginProcess) -> Bool {
-        guard let deadline = pending.removeValue(forKey: client) else { return false }
-        return deadline > .now
-    }
-}
-
 /// A second, revocable endpoint. Nothing here contacts the user's other agent.
 @MainActor
 final class LoginAgent {
@@ -65,7 +14,7 @@ final class LoginAgent {
     // The caller owns agent.lock before initializing or cleaning up endpoints.
     init(runtime: URL, probePath: String? = nil, clientPath: String = "/usr/bin/ssh") {
         self.runtime = runtime
-        self.probePath = probePath ?? LoginProcess(pid: getpid())?.path
+        self.probePath = probePath ?? AgentProcess(pid: getpid())?.path
         self.clientPath = clientPath
         unlink(file.path)
         unlink(runtime.appendingPathComponent("login.sock").path)
@@ -96,12 +45,12 @@ final class LoginAgent {
             // matching probe may use this route, once, for a direct connection.
             for route in hosts.routes {
                 let socket = runtime.appendingPathComponent("login-\(route.id).sock")
-                let grants = LoginGrants()
+                let grants = AgentGrants()
                 let server = try SSHAgentServer(path: socket.path, idleTimeout: 30) { [probePath, clientPath] fd in
                     let denied: SSHAgentServer.Responder = { _ in SSHAgentProtocol.failure }
-                    guard let peer = LoginProcess.peer(fd) else { return denied }
+                    guard let peer = AgentProcess.peer(fd) else { return denied }
                     if peer.path == probePath {
-                        guard let parent = LoginProcess(pid: peer.parent), parent.path == clientPath else { return denied }
+                        guard let parent = AgentProcess(pid: peer.parent), parent.path == clientPath else { return denied }
                         return { frame in
                             guard frame == Data([11]) else { return SSHAgentProtocol.failure }
                             // A rejected Match exec probe leaves OpenSSH on its original configuration.

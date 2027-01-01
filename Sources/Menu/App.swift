@@ -16,6 +16,14 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
                 bindingEditor?.close()
             }
             if sshStatus?.editor?.session != oldValue.login?.editor?.session || !canEditSSHHosts { closeHostEditor() }
+            if token != oldValue.token || !canEditGitApps {
+                pendingGitAppSave = nil
+                gitAppEditor?.close()
+            } else if let pendingGitAppSave, status.gitApps?.requestID == pendingGitAppSave {
+                self.pendingGitAppSave = nil
+                if status.gitApps?.error == nil { gitAppEditor?.close() }
+                else { gitAppEditor?.standardWindowButton(.closeButton)?.isEnabled = true }
+            }
             bindingEditor?.standardWindowButton(.closeButton)?.isEnabled = !status.savingBindings
             hostEditor?.standardWindowButton(.closeButton)?.isEnabled = sshStatus?.savingHosts != true
             if status.keySymbolName != oldValue.keySymbolName { updateStatusIcon() }
@@ -34,6 +42,9 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }()
     private var bindingEditor: NSWindow?
     private var hostEditor: NSWindow?
+    private var gitAppEditor: NSWindow?
+    @Published private var pendingGitAppSave: UUID?
+    var savingGitApps: Bool { pendingGitAppSave != nil }
     private var statusItem: NSStatusItem?
     let menuPanel = MenuPanel()
     @Published private var ownerCheck: (command: Control, context: LAContext)?
@@ -124,11 +135,13 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     }
 
     func send(_ operation: Control.Operation, sealedPIN: Data? = nil, purpose: KeyPurpose? = nil,
-              loginHostEdit: LoginHostEdit? = nil, bindings: KeyBindings? = nil, requestID: UUID? = nil) {
+              loginHostEdit: LoginHostEdit? = nil, gitAppEdit: GitAppEdit? = nil,
+              bindings: KeyBindings? = nil, requestID: UUID? = nil) {
         let command = Control(operation, token: token, sealedPIN: sealedPIN,
                               loginSettings: operation == .configureLogin ? sshSettings : nil,
-                              purpose: purpose, loginHostEdit: loginHostEdit, bindings: bindings, requestID: requestID)
-        if operation == .bind || operation == .setLoginHosts || operation == .pair {
+                              purpose: purpose, loginHostEdit: loginHostEdit, gitAppEdit: gitAppEdit,
+                              bindings: bindings, requestID: requestID)
+        if operation == .bind || operation == .setLoginHosts || operation == .setGitApps || operation == .pair {
             guard !authenticating, status.canApply(command) else { return }
             if let reason = status.ownerAuthenticationReason(for: command) {
                 verifyOwner(for: command, reason: reason)
@@ -169,6 +182,16 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let control,
               var message = try? encoder.encode(command) else { return }
+        if command.op == .setGitApps, let requestID = command.requestID {
+            guard message.count <= Control.maxFrame else {
+                let alert = NSAlert()
+                alert.messageText = "本次更改过多，请分几次保存应用白名单。"
+                alert.runModal()
+                return
+            }
+            pendingGitAppSave = requestID
+            gitAppEditor?.standardWindowButton(.closeButton)?.isEnabled = false
+        }
         message.append(10)
         let frame = message
         writer.async { try? control.write(contentsOf: frame) }
@@ -263,6 +286,10 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
+        if window === gitAppEditor {
+            if case .update = ownerCheck?.command.gitAppEdit { cancelOwnerCheck() }
+            gitAppEditor = nil
+        }
         if window === hostEditor {
             if ownerCheck?.command.op == .setLoginHosts { cancelOwnerCheck() }
             hostEditor = nil
@@ -270,6 +297,39 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         if window === bindingEditor {
             if ownerCheck?.command.op == .bind { cancelOwnerCheck() }
             bindingEditor = nil
+        }
+    }
+
+    var canEditGitApps: Bool { status.consoleUnlocked && status.gitApps != nil && !token.isEmpty }
+
+    func editGitApps() {
+        guard canEditGitApps, let apps = status.gitApps?.apps else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let gitAppEditor { gitAppEditor.makeKeyAndOrderFront(nil); return }
+        let editor = GitAppEditor(draft: GitAppDraft(apps: apps), model: self) { [weak self] in
+            self?.gitAppEditor?.close()
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
+        window.title = "Git 签名应用白名单"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        gitAppEditor = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func chooseGitApps(_ selected: @escaping @MainActor ([URL]) -> Void) {
+        guard let window = gitAppEditor, canEditGitApps else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.prompt = "添加"
+        panel.beginSheetModal(for: window) { [weak self, weak window] response in
+            guard let self, let window, self.gitAppEditor === window, self.canEditGitApps,
+                  response == .OK else { return }
+            selected(panel.urls)
         }
     }
 
@@ -349,6 +409,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         cancelOwnerCheck()
         menuPanel.closeAll()
         bindingEditor?.close()
+        gitAppEditor?.close()
         closePanel()
         closeHostEditor()
         guard !quitting else { return .terminateLater }

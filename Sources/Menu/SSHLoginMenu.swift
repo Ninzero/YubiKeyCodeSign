@@ -105,31 +105,17 @@ extension PanelPageView {
     var hosts: some View {
         VStack(alignment: .leading, spacing: 12) {
             if model.canEditSSHHosts, let edit = model.sshStatus?.editor {
-                if let notice = status.sshNotice { hint(notice) }
-                let names = edit.text.split(separator: "\n")
-                if !names.isEmpty {
-                    section {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(names, id: \.self) { name in
-                                    Text(String(name)).font(.system(.body, design: .monospaced))
-                                        .textSelection(.enabled).padding(.vertical, 7)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(height: surface == .sectionWindow ? nil : min(CGFloat(names.count) * 32 + 4, 216))
-                    }
-                }
-                Text("按域名或别名精确匹配，未列出的主机沿用原 SSH 配置。")
-                    .font(.callout).foregroundStyle(.secondary)
-                Button(names.isEmpty ? "添加主机…" : "编辑白名单…") {
+                let names = edit.text.split(separator: "\n").map(String.init)
+                allowlist(names, id: \.self, noun: "主机", emptyIcon: "desktopcomputer",
+                          caption: names.isEmpty ? "所有主机都会沿用原 SSH 配置。" : "按域名或别名精确匹配，其他主机沿用原 SSH 配置。") { name in
+                    Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
+                    Text(verbatim: name).font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled).help(name)
+                } edit: {
                     guard model.sshStatus?.editor?.session == edit.session else { return }
                     dismissPopover()
                     model.editSSHHosts()
                 }
-                .buttonStyle(.borderedProminent)
             } else {
                 hint("登录密钥就绪后可管理主机。")
             }

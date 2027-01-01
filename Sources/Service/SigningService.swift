@@ -43,7 +43,11 @@ final class SigningService {
         if once != nil { return .authorized }
         return onceTask == nil ? .idle : .authorizing
     }
-    private var gitServer: SSHAgentServer?
+    private var gitServer: GitAgent?
+    private var gitApps = GitAppPolicy()
+    private var gitAppsError: String?
+    private var gitAppsRequestID: UUID?
+    private var gitAppsFile: URL { pairFile.deletingLastPathComponent().appendingPathComponent("git-apps.json") }
     private var gitSession = PurposeSession(.git)
     private var loginSession = PurposeSession(.login)
     private let login: LoginAgent
@@ -74,6 +78,11 @@ final class SigningService {
         instanceLock = fd
         login = LoginAgent(runtime: runtime)
         loginHistory = LoginHistory(store: .current)
+        do { gitApps = try GitAppPolicy.load(from: gitAppsFile) }
+        catch {
+            gitApps = GitAppPolicy(enabled: true)
+            gitAppsError = "无法读取应用白名单，全部转交原签名程序。请重新添加应用或关闭限制。"
+        }
         unlink(runtime.appendingPathComponent("agent.sock").path)
         unlink(runtime.appendingPathComponent("active.pub").path)
         updateGit()
@@ -96,7 +105,9 @@ final class SigningService {
         let event = ServiceStatus(state, token: token, message: message, paired: pair != nil,
                                   deviceType: identity?.deviceType, serial: identity?.pairing.serial,
                                   certificate: identity?.pairing.certificate,
-                                  git: gitSession.status, gitError: gitError, ssh: loginSession.status,
+                                  git: gitSession.status, gitError: gitError,
+                                  gitApps: gitApps.status(error: gitAppsError, requestID: gitAppsRequestID),
+                                  ssh: loginSession.status,
                                   login: currentLoginStatus, bindings: bindings, slots: inventory?.slots ?? [],
                                   scanning: scanning, inventoryID: inventory?.id, bindingError: bindingError,
                                   savingBindings: savingBindings, consoleUnlocked: USBMonitor.consoleUnlocked,
@@ -281,6 +292,18 @@ final class SigningService {
     func control(_ command: Control) async {
         // Preferences take effect even if the device has not been found yet.
         switch command.op {
+        case .setGitApps:
+            guard command.token == token, USBMonitor.consoleUnlocked, let edit = command.gitAppEdit else { return }
+            gitAppsRequestID = command.requestID
+            do {
+                try gitApps.apply(edit, to: gitAppsFile)
+                gitAppsError = nil
+                gitServer?.update(gitApps)
+            } catch {
+                gitAppsError = "应用白名单未更新。" + error.localizedDescription
+            }
+            if let lastStatus { status(lastStatus.state, lastStatus.message) }
+            return
         case .configureLogin:
             guard let settings = command.loginSettings else { return }
             let enabling = !loginSettings.enabled && settings.enabled
@@ -336,7 +359,7 @@ final class SigningService {
         case .setLoginHosts:
             guard let edit = command.loginHostEdit, let key = loginSession.status?.pairedKey else { return }
             await saveLoginHosts(edit, key: key, token: command.token, access: loginSession)
-        case .pause, .revokePIN, .refresh, .enableGit, .disableGit, .configureLogin: break
+        case .pause, .revokePIN, .refresh, .enableGit, .disableGit, .configureLogin, .setGitApps: break
         }
     }
 
@@ -624,14 +647,14 @@ final class SigningService {
     }
 
     private func startGit(binding: KeyBinding, token expected: String, access: PurposeSession) throws {
-        let server = try SSHAgentServer(path: runtime.appendingPathComponent("agent.sock").path) { [weak self] frame in
-            guard let self, (try? self.requireAttachment(expected, signing: access)) != nil,
-                  let request = SSHAgentProtocol.request(frame, key: binding.key) else { return SSHAgentProtocol.failure }
-            switch request {
-            case .identities: return SSHAgentProtocol.identity(binding.key)
-            case .sign(let message, let scheme):
-                return await self.sign(message, scheme: scheme, operation: .gitSign, token: expected, access: access)
-            }
+        let helper = executable.deletingLastPathComponent().appendingPathComponent("git-ssh-sign")
+        let server = try GitAgent(path: runtime.appendingPathComponent("agent.sock").path,
+                                  helper: helper, key: binding.key, policy: gitApps, available: { [weak self] in
+            guard let self else { return false }
+            return (try? self.requireAttachment(expected, signing: access)) != nil
+        }) { [weak self] message, scheme in
+            guard let self else { return SSHAgentProtocol.failure }
+            return await self.sign(message, scheme: scheme, operation: .gitSign, token: expected, access: access)
         }
         do {
             try Data(binding.publicKey.utf8).write(to: runtime.appendingPathComponent("active.pub"), options: .atomic)
