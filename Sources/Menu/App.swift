@@ -15,7 +15,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
             if token != oldValue.token || !canEditBindings || status.bindings != oldValue.bindings {
                 bindingEditor?.close()
             }
-            if sshStatus?.editor?.session != oldValue.login?.editor?.session || !canEditSSHHosts { closeHostEditor() }
+            if sshStatus?.editor?.session != oldValue.login?.editor?.session || !canEditSSHHosts { hostEditor?.close() }
             if token != oldValue.token || !canEditGitApps {
                 pendingGitAppSave = nil
                 gitAppEditor?.close()
@@ -41,7 +41,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         return settings
     }()
     private var bindingEditor: NSWindow?
-    private var hostEditor: NSWindow?
+    @Published private var hostEditor: NSWindow?
     private var gitAppEditor: NSWindow?
     @Published private var pendingGitAppSave: UUID?
     var savingGitApps: Bool { pendingGitAppSave != nil }
@@ -269,7 +269,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
     func setSSH(_ settings: LoginSettings) {
         guard settings != sshSettings,
               let data = try? JSONEncoder().encode(settings) else { return }
-        closeHostEditor()
+        hostEditor?.close()
         sshSettings = settings
         UserDefaults.standard.set(data, forKey: "sshLoginSettings")
         send(.configureLogin)
@@ -279,9 +279,32 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         canEditBindings && sshSettings.enabled && status.ssh?.pairedKey != nil && sshStatus?.editor != nil
     }
 
-    private func closeHostEditor() {
-        hostEditor?.close()
-        hostEditor = nil
+    var canChangeSSHScope: Bool {
+        canEditSSHHosts && hostEditor == nil && !authenticating && !status.savingBindings && sshStatus?.savingHosts != true
+    }
+
+    func setSSHScope(_ scope: LoginHostScope, for edit: LoginHostEdit) {
+        guard canChangeSSHScope, sshStatus?.editor == edit, scope != edit.scope else { return }
+        // This preference only dismisses the first-use notice. Every change
+        // still needs a signed policy from the service.
+        let notice = "acknowledgedAllSSHHostsNotice"
+        if scope == .all, !UserDefaults.standard.bool(forKey: notice) {
+            let alert = NSAlert()
+            alert.messageText = "用 YubiKey 登录全部主机？"
+            alert.informativeText = """
+            接管后，SSH 可能向不同服务器提供同一把登录公钥，只尝试公钥认证。需要 1Password、密码或交互式验证的主机可能无法登录。
+
+            现有名单会保留，重新开启“仅允许指定主机”即可恢复限制。
+            """
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "接管全部主机")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn, canChangeSSHScope, sshStatus?.editor == edit else { return }
+            UserDefaults.standard.set(true, forKey: notice)
+        }
+        var next = edit
+        next.scope = scope
+        send(.setLoginHosts, loginHostEdit: next)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -341,8 +364,10 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
             guard let self, self.canEditSSHHosts, self.sshStatus?.editor?.session == edit.session,
                   self.sshStatus?.savingHosts != true else { return }
             if let text {
-                self.send(.setLoginHosts, loginHostEdit: LoginHostEdit(session: edit.session, text: text))
-            } else { self.closeHostEditor() }
+                var next = edit
+                next.text = text
+                self.send(.setLoginHosts, loginHostEdit: next)
+            } else { self.hostEditor?.close() }
         }
         let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
         window.title = "SSH 服务器白名单"
@@ -411,7 +436,7 @@ final class SigningModel: NSObject, NSApplicationDelegate, NSWindowDelegate, Obs
         bindingEditor?.close()
         gitAppEditor?.close()
         closePanel()
-        closeHostEditor()
+        hostEditor?.close()
         guard !quitting else { return .terminateLater }
         guard process != nil else { return cleanAbandonedSession(reportError: true) ? .terminateNow : .terminateCancel }
         quitting = true

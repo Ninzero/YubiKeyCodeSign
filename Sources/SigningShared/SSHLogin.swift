@@ -19,37 +19,48 @@ package struct LoginSettings: Codable, Equatable, Sendable {
     }
 }
 
+/// This choice is part of the signed host policy, never a LoginSettings preference.
+package enum LoginHostScope: String, Codable, Sendable {
+    case listed, all
+}
+
 package struct LoginHostEdit: Codable, Equatable, Sendable {
     package let session: UUID
     package var text: String
+    package var scope: LoginHostScope
 
-    package init(session: UUID, text: String) {
+    package init(session: UUID, text: String, scope: LoginHostScope = .listed) {
         self.session = session
         self.text = text
+        self.scope = scope
     }
 }
 
 package struct LoginEvent: Codable, Equatable, Sendable {
     package let time: Date
     package let outcome: SigningOutcome
-    // Only an alias is known during a probe. Signing also supplies the remote username.
+    // A probe has no username and the all-hosts route has no alias.
     package let target: String
     // Older records and rejected probes have no signing key fingerprint.
     package let fingerprint: String?
+    package let hostFingerprint: String?
 }
 
 package struct LoginStatus: Codable, Equatable, Sendable {
     package enum Phase: Codable, Equatable, Sendable {
         case confirmHosts, noHosts
         case ready(hostCount: Int)
+        case readyAll
         case paused
         case failed(String)
     }
 
     package var phase: Phase = .noHosts
     package var ready: Bool {
-        if case .ready = phase { return true }
-        return false
+        switch phase {
+        case .ready, .readyAll: true
+        default: false
+        }
     }
     package var editor: LoginHostEdit?
     package var needsConfigUpdate = false
@@ -67,10 +78,12 @@ package struct LoginHostList: Equatable, Sendable {
     package static let limit = 16
 
     package struct Route: Equatable, Sendable {
-        package let host: String
+        // Only the signed all-hosts scope can generate a wildcard.
+        package let host: String?
+        package var pattern: String { host ?? "*" }
 
         package var id: String {
-            let material = "YubiKeyCodeSign SSH host v2\n" + host
+            let material = "YubiKeyCodeSign SSH host v2\n" + pattern
             return SHA256.hash(data: Data(material.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         }
 
@@ -79,9 +92,11 @@ package struct LoginHostList: Equatable, Sendable {
         }
     }
 
+    package let scope: LoginHostScope
+    package let text: String
     package let routes: [Route]
 
-    package init(_ text: String) throws {
+    package init(_ text: String, scope: LoginHostScope = .listed) throws {
         var hosts = Set<String>()
         for (index, line) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
             let name = line.trimmingCharacters(in: .whitespaces)
@@ -96,10 +111,11 @@ package struct LoginHostList: Equatable, Sendable {
             }
             guard hosts.count <= Self.limit else { throw ServiceError("最多可保存 \(Self.limit) 个主机名。") }
         }
-        routes = hosts.sorted().map { Route(host: $0) }
+        let names = hosts.sorted()
+        self.scope = scope
+        self.text = names.joined(separator: "\n")
+        routes = scope == .all ? [Route(host: nil)] : names.map { Route(host: $0) }
     }
-
-    package var text: String { routes.map(\.host).joined(separator: "\n") }
 
     package func snippet(fingerprint: String) throws -> String {
         guard LoginSettings.validFingerprint(fingerprint) else { throw ServiceError("无效的登录密钥指纹。") }
@@ -107,7 +123,7 @@ package struct LoginHostList: Equatable, Sendable {
         let path = "/private/tmp/io.ninzero.YubiKeyCodeSign.%i"
         return routes.map { route in
             """
-            Match originalhost \(route.host) exec "test -x \(helper) && exec \(helper) --login-ready \(fingerprint) \(route.id)"
+            Match originalhost \(route.pattern) exec "test -x \(helper) && exec \(helper) --login-ready \(fingerprint) \(route.id)"
                 IdentityAgent \(path)/login-\(route.id).sock
                 IdentityFile \(path)/login.pub
                 IdentitiesOnly yes

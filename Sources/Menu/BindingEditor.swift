@@ -44,6 +44,9 @@ extension ServiceStatus {
         case .pair where bindings.git?.pin == .never || bindings.login?.pin == .never:
             return "允许替换绑定了免 PIN 密钥的 YubiKey"
         case .setLoginHosts where bindings.login?.pin == .never:
+            if command.loginHostEdit?.scope == .all, login?.editor?.scope != .all {
+                return "允许免 PIN 登录密钥用于全部 SSH 主机"
+            }
             return "允许为免 PIN 登录密钥更新 SSH 服务器白名单"
         case .setGitApps where bindings.git?.pin == .never:
             switch command.gitAppEdit {
@@ -195,7 +198,7 @@ struct BindingEditor: View {
                 } else if saved?.key != key.key {
                     Text(purpose == .git
                          ? "本机进程可请求 Git 签名，请同步 Git 的签名公钥和验签配置。"
-                         : "请在服务器登记登录公钥，并在 SSH 登录菜单中核对并保存白名单。")
+                         : "请在服务器登记登录公钥，并在 SSH 登录菜单中确认接管范围和白名单。")
                         .font(.callout)
                 }
             } else {

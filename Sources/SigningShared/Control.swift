@@ -50,7 +50,7 @@ package struct UserInteraction: Codable, Equatable, Sendable {
         case authorize([KeyPurpose])
         case gitSign
         case sshLogin(String)
-        case saveLoginHosts
+        case saveLoginHosts(LoginHostScope)
     }
 
     package let id: UUID

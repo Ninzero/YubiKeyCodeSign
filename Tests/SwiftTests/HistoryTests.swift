@@ -284,6 +284,30 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(HistoryItem(login: old).fingerprints.isEmpty)
     }
 
+    func testAllHostsHistoryDistinguishesServerAndLoginKeysWithoutInventingAnAlias() throws {
+        let directory = try TestDirectory()
+        defer { withExtendedLifetime(directory) {} }
+        let store = SigningHistory(home: directory.url, runtime: directory.url)
+        let server = LoginSettings.fingerprint(Data([1]))
+        let key = LoginSettings.fingerprint(Data([2]))
+        var login = LoginHistory(store: store)
+        login.record(.signed, target: "deploy", fingerprint: key, hostFingerprint: server)
+        login.record(.fallback, target: "")
+        let events = store.recentLogins()
+        XCTAssertEqual(events, login.recent)
+        let fallback = HistoryItem(login: try XCTUnwrap(events.first))
+        XCTAssertEqual(fallback.title, "全部主机")
+        XCTAssertNil(fallback.loginTarget)
+        XCTAssertTrue(fallback.fingerprints.isEmpty)
+        let signed = HistoryItem(login: try XCTUnwrap(events.last))
+        XCTAssertTrue(signed.title.hasPrefix("deploy"))
+        XCTAssertNil(signed.loginTarget)
+        XCTAssertEqual(signed.fingerprints, [
+            .init(label: "服务器主机密钥指纹", value: server),
+            .init(label: "签名公钥指纹", value: key)
+        ])
+    }
+
     func testSSHHistorySurvivesNewSessionAndRestartWithRawDatesAndLimit() throws {
         let directory = try TestDirectory()
         defer { withExtendedLifetime(directory) {} }

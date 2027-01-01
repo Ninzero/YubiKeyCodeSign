@@ -7,11 +7,11 @@ import SigningShared
 struct SSHLoginProtocol {
     private typealias Reader = SSHAgentProtocol.Reader
     private let key: Data
-    private let originalHost: String
+    private let originalHost: String?
     private var binding: Binding?
     private var attemptedBind = false
 
-    init(key: Data, originalHost: String) {
+    init(key: Data, originalHost: String?) {
         self.key = key
         self.originalHost = originalHost
     }
@@ -20,7 +20,11 @@ struct SSHLoginProtocol {
         let message: Data
         let scheme: String
         let username: String
-        let originalHost: String
+        let originalHost: String?
+        let hostFingerprint: String?
+
+        var target: String { originalHost.map { "\(username)@\($0)" } ?? username }
+        var prompt: String { hostFingerprint.map { "\(username) · 主机指纹 \($0)" } ?? target }
     }
 
     enum Action {
@@ -65,7 +69,7 @@ struct SSHLoginProtocol {
             self.host = host
         }
 
-        func authentication(_ message: Data, key: Data, scheme: String, originalHost: String) -> Authentication? {
+        func authentication(_ message: Data, key: Data, scheme: String, originalHost: String?) -> Authentication? {
             var data = Reader(bytes: message)
             guard data.field() == session, data.bytes.popFirst() == 50, // SSH_MSG_USERAUTH_REQUEST
                   let user = data.field(), (1...255).contains(user.count),
@@ -78,7 +82,10 @@ struct SSHLoginProtocol {
                 guard data.field() == host else { return nil }
             } else if method != Data("publickey".utf8) { return nil }
             guard data.bytes.isEmpty else { return nil }
-            return Authentication(message: message, scheme: scheme, username: username, originalHost: originalHost)
+            // The catch-all probe has no alias. Identify the server by the key
+            // in the verified binding instead of interpolating %n into a shell.
+            return Authentication(message: message, scheme: scheme, username: username, originalHost: originalHost,
+                                  hostFingerprint: originalHost == nil ? LoginSettings.fingerprint(host) : nil)
         }
     }
 }

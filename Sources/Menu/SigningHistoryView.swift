@@ -24,6 +24,7 @@ struct HistoryItem: Hashable {
     let time: Date
     let outcome: SigningOutcome
     let title: String
+    let loginTarget: String?
     let status: String?
     let iconLabel: String?
     let reason: String?
@@ -34,6 +35,7 @@ struct HistoryItem: Hashable {
         time = event.time
         outcome = event.reason.outcome
         title = event.application ?? event.reason.action
+        loginTarget = nil
         // With an app name as the title, only the icon conveys the result.
         iconLabel = event.application == nil ? nil : event.reason.action
         status = nil
@@ -67,7 +69,13 @@ struct HistoryItem: Hashable {
     init(login event: LoginEvent) {
         time = event.time
         outcome = event.outcome
-        title = event.target
+        if let host = event.hostFingerprint {
+            title = "\(event.target) · \(host.prefix(16))…"
+            loginTarget = nil
+        } else {
+            title = event.target.isEmpty ? "全部主机" : event.target
+            loginTarget = event.target.isEmpty ? nil : event.target
+        }
         iconLabel = nil
         status = switch outcome {
         case .signed: "已签名"
@@ -75,11 +83,15 @@ struct HistoryItem: Hashable {
         case .fallback: "未接管"
         }
         reason = outcome == .fallback ? "预检未通过，沿用原 SSH 配置" : nil
-        note = outcome == .fallback ? "本次预检只记录了主机别名，无法确认后续使用的密钥或登录结果。" : nil
-        if outcome != .fallback, let key = event.fingerprint {
-            fingerprints = [.signingKey(key, outcome: outcome)]
-        } else {
+        if outcome == .fallback {
+            note = event.target.isEmpty ? "接管全部主机时，预检无法获取主机别名或登录结果。" : "本次预检只记录了主机别名，无法确认后续使用的密钥或登录结果。"
             fingerprints = []
+        } else {
+            note = nil
+            fingerprints = [
+                event.hostFingerprint.map { Fingerprint(label: "服务器主机密钥指纹", value: $0) },
+                event.fingerprint.map { Fingerprint.signingKey($0, outcome: event.outcome) }
+            ].compactMap { $0 }
         }
     }
 }
@@ -245,9 +257,9 @@ private struct HistoryRow: View {
             .modifier(RowFocus(navigates: true))
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             .contextMenu {
-                if item.status != nil {
+                if let target = item.loginTarget {
                     Button(item.outcome == .fallback ? "复制主机别名" : "复制登录目标") {
-                        copyToClipboard(item.title)
+                        copyToClipboard(target)
                     }
                 }
             }

@@ -33,7 +33,7 @@ final class LoginAgent {
     }
 
     func start(key: Data, hosts: LoginHostList, available: @escaping @MainActor () -> Bool,
-               probeRejected: @escaping @MainActor (String) -> Void = { _ in },
+               probeRejected: @escaping @MainActor (String?) -> Void = { _ in },
                sign: @escaping @MainActor (SSHLoginProtocol.Authentication) async -> Data) throws {
         stop()
         guard !hosts.routes.isEmpty else { return }

@@ -19,14 +19,24 @@ struct LoginHostAccess {
 /// the derived OpenSSH rules. Only the service's explicit save operation can
 /// produce a new signed list. No unsigned preference can authorize a login.
 enum LoginHostFile {
-    private static let prefix = "# YubiKeyCodeSign SSH v2 "
-    private static let legacyPrefix = "# YubiKeyCodeSign SSH v1 "
+    private enum Format: Int, CaseIterable {
+        case pinned = 1, listed = 2, scoped = 3
+
+        var prefix: String { "# YubiKeyCodeSign SSH v\(rawValue) " }
+    }
+
     private static let invalid = ServiceError("无法验证服务器白名单，请重新核对并保存。")
 
-    private static func message(_ text: String, version: Int = 2) -> Data {
+    private static func payload(_ hosts: LoginHostList, format: Format) -> String {
+        guard format == .scoped else { return hosts.text }
+        // A space cannot occur in a host name. Even an empty list signs the scope.
+        return "scope \(hosts.scope.rawValue)" + (hosts.text.isEmpty ? "" : "\n" + hosts.text)
+    }
+
+    private static func message(_ text: String, format: Format) -> Data {
         // Fixed-size, domain-separated input. Never sign a control frame or
         // user-provided bytes directly, even when editing the first entry.
-        Data("YubiKeyCodeSign SSH server allowlist v\(version)\0".utf8) + Data(SHA256.hash(data: Data(text.utf8)))
+        Data("YubiKeyCodeSign SSH server allowlist v\(format.rawValue)\0".utf8) + Data(SHA256.hash(data: Data(text.utf8)))
     }
 
     private static func verify(_ signature: Data, message: Data, key: Data) throws {
@@ -37,10 +47,11 @@ enum LoginHostFile {
                                   scheme: identity.algorithm.defaultScheme) else { throw invalid }
     }
 
-    private static func encode(_ hosts: LoginHostList, key: Data, signature: Data) throws -> Data {
-        try verify(signature, message: message(hosts.text), key: key)
-        let entries = hosts.text.split(separator: "\n").map { "# \($0)" }
-        let header = ([prefix + signature.base64EncodedString()] + entries).joined(separator: "\n")
+    private static func encode(_ hosts: LoginHostList, format: Format, key: Data, signature: Data) throws -> Data {
+        let text = payload(hosts, format: format)
+        try verify(signature, message: message(text, format: format), key: key)
+        let entries = text.split(separator: "\n").map { "# \($0)" }
+        let header = ([format.prefix + signature.base64EncodedString()] + entries).joined(separator: "\n")
         let config = try hosts.snippet(fingerprint: LoginSettings.fingerprint(key))
         return Data((header + "\n\n" + config).utf8)
     }
@@ -50,7 +61,21 @@ enum LoginHostFile {
         case pendingConfirmation(LoginHostList)
     }
 
-    static func load(from file: URL, key: Data) throws -> Loaded {
+    static func load(from file: URL, key: Data, previousKey: Data? = nil) throws -> Loaded {
+        do { return try verifiedFile(file, key: key) }
+        catch {
+            // Carry forward verified names as a draft. No access, including
+            // the all-hosts scope, can be inherited by a replacement key.
+            guard let previousKey, previousKey != key,
+                  let old = try? verifiedFile(file, key: previousKey) else { throw error }
+            switch old {
+            case .active(let list, _), .pendingConfirmation(let list):
+                return .pendingConfirmation(try LoginHostList(list.text))
+            }
+        }
+    }
+
+    private static func verifiedFile(_ file: URL, key: Data) throws -> Loaded {
         let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd == -1 && errno == ENOENT { return .active(try LoginHostList("")) }
         guard fd >= 0 else { throw invalid }
@@ -61,25 +86,35 @@ enum LoginHostFile {
               let data = try handle.read(upToCount: 32_769), data.count == info.st_size,
               let content = String(data: data, encoding: .utf8), let end = content.range(of: "\n\n") else { throw invalid }
         let lines = content[..<end.lowerBound].split(separator: "\n")
-        guard let first = lines.first, first.hasPrefix(prefix) || first.hasPrefix(legacyPrefix),
+        guard let first = lines.first, let format = Format.allCases.first(where: { first.hasPrefix($0.prefix) }),
               lines.dropFirst().allSatisfy({ $0.hasPrefix("# ") }),
-              let signature = Data(base64Encoded: String(first.dropFirst(prefix.count))) else { throw invalid }
+              let signature = Data(base64Encoded: String(first.dropFirst(format.prefix.count))) else { throw invalid }
         let entries = lines.dropFirst().map { $0.dropFirst(2) }
-        let text = entries.joined(separator: "\n")
-        if first.hasPrefix(legacyPrefix) {
+        let hosts: LoginHostList
+        switch format {
+        case .pinned:
             // A signed v1 list is a draft, never permission to drop its pins silently.
             // Discard the old SSH directives and collapse key rotations to one name.
-            try verify(signature, message: message(text, version: 1), key: key)
+            try verify(signature, message: message(entries.joined(separator: "\n"), format: format), key: key)
             let names = try entries.map { entry in
                 let fields = entry.split(separator: " ")
                 guard fields.count == 2, LoginSettings.validFingerprint(String(fields[1])) else { throw invalid }
                 return String(fields[0])
             }
             return .pendingConfirmation(try LoginHostList(Set(names).sorted().joined(separator: "\n")))
+        case .listed:
+            guard let list = try? LoginHostList(entries.joined(separator: "\n")) else { throw invalid }
+            hosts = list
+        case .scoped:
+            guard let first = entries.first, first.hasPrefix("scope "),
+                  let scope = LoginHostScope(rawValue: String(first.dropFirst("scope ".count))),
+                  let list = try? LoginHostList(entries.dropFirst().joined(separator: "\n"), scope: scope)
+            else { throw invalid }
+            hosts = list
         }
-        guard let hosts = try? LoginHostList(text) else { throw invalid }
-        let expected = try encode(hosts, key: key, signature: signature)
+        let expected = try encode(hosts, format: format, key: key, signature: signature)
         if data == expected { return .active(hosts) }
+        guard format == .listed else { throw invalid }
 
         // Both v2 templates sign the same host list. Reconstruct the old rules
         // from verified names, never by normalizing the file being checked.
@@ -92,9 +127,9 @@ enum LoginHostFile {
     @MainActor static func save(_ edit: LoginHostEdit, to file: URL, key: Data,
                                 authorize: () throws -> UUID?, sign: (Data) async throws -> Data) async throws {
         guard try authorize() == edit.session else { throw CancellationError() }
-        let hosts = try LoginHostList(edit.text)
-        let signature = try await sign(message(hosts.text))
-        let data = try encode(hosts, key: key, signature: signature)
+        let hosts = try LoginHostList(edit.text, scope: edit.scope)
+        let signature = try await sign(message(payload(hosts, format: .scoped), format: .scoped))
+        let data = try encode(hosts, format: .scoped, key: key, signature: signature)
         // The reader may have been busy or the user may have locked the key
         // during an APDU. Recheck at the commit point without an intervening await.
         guard try authorize() == edit.session else { throw CancellationError() }

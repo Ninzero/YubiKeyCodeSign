@@ -90,6 +90,26 @@ final class PINPanelTests: XCTestCase {
                                                        interaction: request)) { _ in })
     }
 
+    @MainActor func testHostScopePromptShowsWhichAccessIsBeingSaved() throws {
+        let app = NSApplication.shared
+        let bindings = KeyBindings(login: try binding(.authentication, pin: .always))
+        for scope in [LoginHostScope.listed, .all] {
+            let request = UserInteraction(.saveLoginHosts(scope), sealingKey: try makeKeyPair().1)
+            let status = ServiceStatus("ready", message: "", serial: 12347446, bindings: bindings, interaction: request)
+            let decoded = try JSONDecoder().decode(ServiceStatus.self, from: JSONEncoder().encode(status))
+            XCTAssertEqual(decoded.interaction?.targets, [.login])
+            let controller = try PINPanel(decoded) { _ in XCTFail("Inspecting the scope must not submit a PIN") }
+            defer { controller.dismissPanel() }
+            controller.show()
+            let panel = try XCTUnwrap(app.windows.first { $0.title == "输入 PIV PIN" && $0.isVisible })
+            let labels = descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTextField }
+            let title = scope == .all ? "保存 SSH 范围 · 全部主机" : "保存 SSH 白名单"
+            let label = try XCTUnwrap(labels.first { $0.stringValue == title })
+            XCTAssertFalse(label.isHiddenOrHasHiddenAncestor)
+            XCTAssertGreaterThanOrEqual(label.bounds.width, label.intrinsicContentSize.width)
+        }
+    }
+
     @MainActor func testPromptTakesKeyboardFocusAndClearsInputOnSubmit() throws {
         let app = NSApplication.shared
         let (key, wireKey) = try makeKeyPair()

@@ -312,6 +312,7 @@ final class MenuTests: XCTestCase {
     func testSSHPhaseSurvivesServiceMessageAndLeavesGitActive() throws {
         let cases: [(LoginStatus.Phase, String)] = [
             (.confirmHosts, "待确认白名单"), (.noHosts, "待添加主机"), (.ready(hostCount: 16), "就绪 · 16 台主机"),
+            (.readyAll, "就绪 · 全部主机"),
             (.paused, "锁屏已暂停"), (.failed("白名单校验失败"), "暂不可用")
         ]
         for (phase, summary) in cases {
@@ -323,8 +324,72 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(status.gitSummary(enabled: true), "已接管")
             XCTAssertEqual(status.sshSummary(enabled: true), summary)
             XCTAssertEqual(status.sshSummary(enabled: false), "未接管")
-            XCTAssertEqual(status.login?.ready, phase == .ready(hostCount: 16))
+            XCTAssertEqual(status.login?.ready, phase == .ready(hostCount: 16) || phase == .readyAll)
         }
+    }
+
+    func testHostScopeDescribesActivePolicyIndependentlyOfSavedNames() {
+        var login = LoginStatus()
+        var edit = LoginHostEdit(session: UUID(), text: "")
+        XCTAssertEqual(login.scopeSummary, "未添加主机")
+        XCTAssertTrue(edit.scopeDescription.contains("名单为空"))
+        edit.scope = .all
+        login.phase = .readyAll
+        XCTAssertEqual(login.scopeSummary, "全部主机")
+        XCTAssertTrue(edit.scopeDescription.contains("无需添加主机"))
+        edit.text = "saved.example"
+        XCTAssertTrue(edit.scopeDescription.contains("暂不生效"))
+        login.editor = edit
+        let status = ServiceStatus("ready", message: "", ssh: .paired(Data([1])), login: login)
+        XCTAssertFalse(status.needsAttention(.login))
+        XCTAssertNil(status.sshOverviewNotice)
+        edit.scope = .listed
+        login.phase = .ready(hostCount: 1)
+        XCTAssertEqual(login.scopeSummary, "1 台")
+        XCTAssertTrue(edit.scopeDescription.contains("精确匹配"))
+    }
+
+    @MainActor func testScopeSwitchWaitsForHostEditorAndEditSession() throws {
+        let app = NSApplication.shared
+        // Enable the master switch for this test process without saving preferences.
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var settings = LoginSettings()
+        settings.enabled = true
+        var arguments = original
+        arguments["sshLoginSettings"] = try JSONEncoder().encode(settings)
+        defaults.setVolatileDomain(arguments, forName: domain)
+        defer { defaults.setVolatileDomain(original, forName: domain) }
+
+        let model = SigningModel()
+        let key = try binding(.authentication, pin: .once)
+        var login = LoginStatus()
+        login.phase = .readyAll
+        login.editor = LoginHostEdit(session: UUID(), text: "build.example", scope: .all)
+        func emit(unlocked: Bool = true) throws {
+            let status = ServiceStatus("ready", token: "A", message: "", ssh: .paired(key.key), login: login,
+                                       bindings: KeyBindings(login: key), consoleUnlocked: unlocked)
+            model.update(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+        }
+        try emit()
+        XCTAssertTrue(model.canChangeSSHScope)
+        model.editSSHHosts()
+        let editor = try XCTUnwrap(app.windows.first { $0.title == "SSH 服务器白名单" && $0.isVisible })
+        defer { editor.close() }
+        XCTAssertFalse(model.canChangeSSHScope)
+        editor.close()
+        XCTAssertTrue(model.canChangeSSHScope)
+        login.savingHosts = true
+        try emit()
+        XCTAssertFalse(model.canChangeSSHScope)
+        login.savingHosts = false
+        try emit()
+        XCTAssertTrue(model.canChangeSSHScope)
+        model.editSSHHosts()
+        login.editor = nil
+        try emit(unlocked: false)
+        XCTAssertFalse(model.canChangeSSHScope)
+        XCTAssertFalse(app.windows.contains { $0.title == "SSH 服务器白名单" && $0.isVisible })
     }
 
     func testEitherSlotMayNeedAttentionWithoutBlockingTheOther() throws {
@@ -540,10 +605,16 @@ final class MenuTests: XCTestCase {
         let save = Control(.setLoginHosts, token: "A", loginHostEdit: edit)
         XCTAssertNotNil(status.ownerAuthenticationReason(for: save))
         XCTAssertTrue(status.canApply(save))
+        var all = edit
+        all.scope = .all
+        let widen = Control(.setLoginHosts, token: "A", loginHostEdit: all)
+        XCTAssertTrue(status.canApply(widen))
+        XCTAssertTrue(status.ownerAuthenticationReason(for: widen)?.contains("全部 SSH 主机") == true)
         XCTAssertFalse(status.canApply(Control(.setLoginHosts, token: "A", loginHostEdit: .init(session: UUID(), text: ""))))
         let locked = ServiceStatus("ready", token: "A", message: "", ssh: .paired(never.key), login: login,
                                    bindings: both, consoleUnlocked: false)
         XCTAssertFalse(locked.canApply(save))
+        XCTAssertFalse(locked.canApply(widen))
     }
 
     @MainActor func testGitAppEditorWorksWithoutDeviceAndClosesOnLock() throws {

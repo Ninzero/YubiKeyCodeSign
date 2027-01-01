@@ -217,8 +217,10 @@ package struct LoginHistory {
         recent = store.recentLogins()
     }
 
-    package mutating func record(_ outcome: SigningOutcome, target: String, fingerprint: String? = nil, at time: Date = Date()) {
-        let event = LoginEvent(time: time, outcome: outcome, target: target, fingerprint: fingerprint)
+    package mutating func record(_ outcome: SigningOutcome, target: String, fingerprint: String? = nil,
+                                 hostFingerprint: String? = nil, at time: Date = Date()) {
+        let event = LoginEvent(time: time, outcome: outcome, target: target, fingerprint: fingerprint,
+                               hostFingerprint: hostFingerprint)
         recent.insert(event, at: 0)
         if recent.count > SigningHistory.limit { recent.removeLast() }
         store.saveLogins(recent)

@@ -55,7 +55,7 @@ final class SigningService {
     private var loginStatus = LoginStatus()
     private var loginHistory: LoginHistory
     private var loginAccess = LoginHostAccess()
-    private var loginHostText = ""
+    private var loginHosts: LoginHostList?
     private var previousLoginKey: Data?
     private var loginHostFile: URL { pairFile.deletingLastPathComponent().appendingPathComponent("ssh-login.conf") }
     private var nextScan = ContinuousClock.now
@@ -134,7 +134,7 @@ final class SigningService {
         status.recent = loginHistory.recent
         let unlocked = USBMonitor.consoleUnlocked
         if let session = editSession(consoleUnlocked: unlocked) {
-            status.editor = LoginHostEdit(session: session, text: loginHostText)
+            status.editor = LoginHostEdit(session: session, text: loginHosts?.text ?? "", scope: loginHosts?.scope ?? .listed)
         }
         if status.ready && !unlocked && bindings.login?.allowsLockedUse(for: .login, allowLockedLogin: loginSettings.allowLocked) != true {
             status.phase = .paused
@@ -483,7 +483,7 @@ final class SigningService {
         case .login:
             loginSession = PurposeSession(.login)
             loginAccess = LoginHostAccess()
-            loginHostText = ""
+            loginHosts = nil
             login.stop()
             loginStatus = LoginStatus()
         }
@@ -635,14 +635,15 @@ final class SigningService {
                 try self.requireAttachment(expected, signing: access)
                 return self.editSession(consoleUnlocked: USBMonitor.consoleUnlocked)
             }, sign: { message in
-                try await self.signOnCard(message, scheme: binding.algorithm.defaultScheme, operation: .saveLoginHosts,
+                try await self.signOnCard(message, scheme: binding.algorithm.defaultScheme, operation: .saveLoginHosts(edit.scope),
                                           token: expected, access: access, editing: edit.session)
             })
             previousLoginKey = nil
             refresh(.login)
         } catch {
             guard token == expected, access === loginSession else { return }
-            loginStatus.hostSaveError = "白名单未保存 · " + Self.display(error)
+            let changedScope = edit.scope != (loginHosts?.scope ?? .listed)
+            loginStatus.hostSaveError = (changedScope ? "接管范围未更改 · " : "白名单未保存 · ") + Self.display(error)
         }
     }
 
@@ -668,27 +669,16 @@ final class SigningService {
 
     private func startLogin(key: Data, token expected: String, access: PurposeSession) throws {
         let hosts: LoginHostList
-        let loaded: LoginHostFile.Loaded
-        do { loaded = try LoginHostFile.load(from: loginHostFile, key: key) }
-        catch {
-            // Only a validated old file may prefill the editor. A fresh
-            // signature is required before this key can serve those hosts.
-            guard let old = previousLoginKey, old != key,
-                  let oldList = try? LoginHostFile.load(from: loginHostFile, key: old) else { throw error }
-            switch oldList {
-            case .active(let list, _), .pendingConfirmation(let list): loaded = .pendingConfirmation(list)
-            }
-        }
-        switch loaded {
+        switch try LoginHostFile.load(from: loginHostFile, key: key, previousKey: previousLoginKey) {
         case .pendingConfirmation(let draft):
-            loginHostText = draft.text
+            loginHosts = draft
             loginStatus.phase = .confirmHosts
             return
         case .active(let list, let needsConfigUpdate):
             hosts = list
             loginStatus.needsConfigUpdate = needsConfigUpdate
         }
-        loginHostText = hosts.text
+        loginHosts = hosts
         guard !hosts.routes.isEmpty else {
             loginStatus.phase = .noHosts
             return
@@ -699,21 +689,21 @@ final class SigningService {
             return (try? self.requireAttachment(expected, signing: access)) != nil
         }, probeRejected: { [weak self] host in
             guard let self, access === self.loginSession, !Task.isCancelled else { return }
-            self.loginHistory.record(.fallback, target: host)
+            self.loginHistory.record(.fallback, target: host ?? "")
             self.updateStatus()
         }, sign: { [weak self] request in
             guard let self else { return SSHAgentProtocol.failure }
-            let remote = "\(request.username)@\(request.originalHost)"
-            let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(remote),
+            let result = await self.sign(request.message, scheme: request.scheme, operation: .sshLogin(request.prompt),
                                          token: expected, access: access)
             if access === self.loginSession {
                 let outcome: SigningOutcome = result == SSHAgentProtocol.failure ? .failed : .signed
-                self.loginHistory.record(outcome, target: remote, fingerprint: fingerprint)
+                self.loginHistory.record(outcome, target: request.target, fingerprint: fingerprint,
+                                         hostFingerprint: request.hostFingerprint)
                 self.updateStatus()
             }
             return result
         })
-        loginStatus.phase = .ready(hostCount: hosts.routes.count)
+        loginStatus.phase = hosts.scope == .all ? .readyAll : .ready(hostCount: hosts.routes.count)
     }
 
     // PIN input happens before acquiring the reader. An Always credential is

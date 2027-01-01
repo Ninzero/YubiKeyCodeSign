@@ -58,6 +58,8 @@ final class SSHLoginTests: XCTestCase {
             XCTAssertEqual(auth.message, message)
             XCTAssertEqual(auth.username, "git")
             XCTAssertEqual(auth.originalHost, "github.com")
+            XCTAssertNil(auth.hostFingerprint)
+            XCTAssertEqual(auth.prompt, "git@github.com")
         }
         var git = Data("SSHSIG".utf8)
         git += field(Data("git".utf8)) + field(Data()) + field(Data("sha256".utf8)) + field(f.session)
@@ -73,6 +75,24 @@ final class SSHLoginTests: XCTestCase {
         }
         XCTAssertEqual(try client.request(f.binding()).reply, Data([28]))
         XCTAssertEqual(client.request(f.packet(f.message())).reply, failure)
+    }
+
+    func testAllHostsIdentifiesTheVerifiedServerWithoutTrustingAnAlias() throws {
+        let f = LoginFixture()
+        var client = SSHLoginProtocol(key: f.key, originalHost: nil)
+        XCTAssertEqual(client.request(f.packet(f.message())).reply, SSHAgentProtocol.failure)
+        XCTAssertEqual(try client.request(f.binding()).reply, Data([6]))
+        XCTAssertEqual(client.request(f.packet(f.message(serverKey: f.key))).reply, SSHAgentProtocol.failure)
+        for message in [f.message(), f.message(serverKey: f.host)] {
+            guard case .sign(let auth) = client.request(f.packet(message)) else { return XCTFail("Valid userauth rejected") }
+            XCTAssertNil(auth.originalHost)
+            XCTAssertEqual(auth.target, "git")
+            XCTAssertEqual(auth.hostFingerprint, LoginSettings.fingerprint(f.host))
+            XCTAssertTrue(auth.prompt.contains(LoginSettings.fingerprint(f.host)))
+        }
+        var forwarded = SSHLoginProtocol(key: f.key, originalHost: nil)
+        XCTAssertEqual(try forwarded.request(f.binding(forward: true)).reply, Data([28]))
+        XCTAssertEqual(forwarded.request(f.packet(f.message())).reply, SSHAgentProtocol.failure)
     }
 
     func testInvalidSessionProofsAndForwardingAreDenied() throws {
@@ -186,14 +206,15 @@ final class SSHLoginTests: XCTestCase {
         XCTAssertFalse(settings.enabled)
         XCTAssertFalse(settings.allowLocked)
         let fp = LoginSettings.fingerprint(LoginFixture().host)
-        let old = Data(#"{"enabled":false,"allowLocked":false,"hostFingerprints":["\#(fp)"]}"#.utf8)
+        let old = Data(#"{"enabled":false,"allowLocked":false,"scope":"all","hostFingerprints":["\#(fp)"]}"#.utf8)
         let decoded = try JSONDecoder().decode(LoginSettings.self, from: old)
         XCTAssertEqual(decoded, settings)
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("hostFingerprints"))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self).contains("scope"))
 
         let entries = (0..<LoginHostList.limit).map { "\(String(repeating: "a", count: 253))\(String(format: "%02d", $0))" }
         let hosts = try LoginHostList(entries.joined(separator: "\n"))
-        let edit = LoginHostEdit(session: UUID(), text: hosts.text)
+        let edit = LoginHostEdit(session: UUID(), text: hosts.text, scope: .all)
         let command = Control(.setLoginHosts, token: UUID().uuidString, loginHostEdit: edit)
         let data = try JSONEncoder().encode(command)
         XCTAssertLessThan(data.count, Control.maxFrame)
@@ -209,6 +230,7 @@ final class SSHLoginTests: XCTestCase {
             XCTAssertThrowsError(try LoginHostList(invalid))
         }
         XCTAssertEqual(try LoginHostList("  \n").snippet(fingerprint: key), "")
+        XCTAssertThrowsError(try LoginHostList("*", scope: .all))
         let list = try LoginHostList("  Foo\t\nBar\n\nGitHub.COM ")
         XCTAssertEqual(list.text, "bar\nfoo\ngithub.com")
         XCTAssertEqual(try LoginHostList(list.text), list)
@@ -258,7 +280,7 @@ final class SSHLoginTests: XCTestCase {
         let path = "/private/tmp/io.ninzero.YubiKeyCodeSign.%i"
         let old = "# YubiKeyCodeSign SSH v2 \(signature)\n# github.com\n# gitlab.com\n\n" + hosts.routes.map { route in
             """
-            Match originalhost \(route.host) exec "test -x \(helper) && exec \(helper) --login-ready \(LoginSettings.fingerprint(f.key)) \(route.id)"
+            Match originalhost \(route.pattern) exec "test -x \(helper) && exec \(helper) --login-ready \(LoginSettings.fingerprint(f.key)) \(route.id)"
                 IdentityAgent \(path)/login-\(route.id).sock
                 IdentityFile \(path)/login.pub
                 IdentitiesOnly yes
@@ -281,6 +303,11 @@ final class SSHLoginTests: XCTestCase {
         XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(hosts, needsConfigUpdate: true))
         XCTAssertEqual(try Data(contentsOf: file), Data(old.utf8))
 
+        let v2 = old.replacingOccurrences(of: "BatchMode yes", with: "PreferredAuthentications publickey")
+        try Data(v2.utf8).write(to: file)
+        XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(hosts))
+        XCTAssertEqual(try Data(contentsOf: file), Data(v2.utf8))
+        try Data(old.utf8).write(to: file)
         let edit = LoginHostEdit(session: UUID(), text: hosts.text)
         try await LoginHostFile.save(edit, to: file, key: f.key, authorize: { edit.session }) { try f.login.signature(for: $0) }
         XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(hosts))
@@ -304,7 +331,7 @@ final class SSHLoginTests: XCTestCase {
         let temp = try TestDirectory(), f = LoginFixture()
         defer { withExtendedLifetime(temp) {} }
         let file = temp.url.appendingPathComponent("ssh-login.conf")
-        let session = UUID(), edit = LoginHostEdit(session: session, text: "host")
+        let session = UUID(), edit = LoginHostEdit(session: session, text: "host", scope: .all)
         let previous = Data("unchanged".utf8)
         try previous.write(to: file)
         for grant in [nil, UUID()] {
@@ -337,7 +364,7 @@ final class SSHLoginTests: XCTestCase {
         XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(try LoginHostList("")))
         let edit = LoginHostEdit(session: UUID(), text: "primary\nbackup")
         try await LoginHostFile.save(edit, to: file, key: f.key, authorize: { edit.session }) { message in
-            XCTAssertTrue(message.starts(with: "YubiKeyCodeSign SSH server allowlist v2\0".utf8))
+            XCTAssertTrue(message.starts(with: "YubiKeyCodeSign SSH server allowlist v3\0".utf8))
             return try f.login.signature(for: message)
         }
         XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(try LoginHostList(edit.text)))
@@ -356,6 +383,54 @@ final class SSHLoginTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("IdentityAgent"))
     }
 
+    @MainActor func testSignedScopeSurvivesEditsAndCannotBeChangedWithoutSigning() async throws {
+        let temp = try TestDirectory(), f = LoginFixture()
+        defer { withExtendedLifetime(temp) {} }
+        let file = temp.url.appendingPathComponent("ssh-login.conf")
+        let session = UUID()
+        func save(_ edit: LoginHostEdit) async throws -> String {
+            try await LoginHostFile.save(edit, to: file, key: f.key, authorize: { session }) {
+                try f.login.signature(for: $0)
+            }
+            return try String(contentsOf: file, encoding: .utf8)
+        }
+        for text in ["", "backup\nprimary"] {
+            var edit = LoginHostEdit(session: session, text: text)
+            XCTAssertEqual(edit.scope, .listed)
+            let listed = try await save(edit)
+            let restricted = try LoginHostList(text)
+            XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(restricted))
+            XCTAssertFalse(listed.contains("Match originalhost *"))
+            edit.scope = .all
+            let all = try await save(edit)
+            let policy = try LoginHostList(text, scope: .all)
+            XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(policy))
+            XCTAssertEqual(policy.text, text)
+            XCTAssertEqual(policy.routes.count, 1)
+            XCTAssertNil(policy.routes[0].host)
+            XCTAssertTrue(all.contains("Match originalhost * exec "))
+            XCTAssertFalse(all.contains("Match originalhost primary"))
+            XCTAssertFalse(all.contains("%n"))
+            XCTAssertFalse(all.contains("%h"))
+            XCTAssertEqual(try LoginHostFile.load(from: file, key: f.host, previousKey: f.key), .pendingConfirmation(restricted))
+            // Replace the entire body with the other valid template. File
+            // comparison alone cannot detect this without signing the scope.
+            let listedHeader = try XCTUnwrap(listed.split(separator: "\n").first)
+            let allHeader = try XCTUnwrap(all.split(separator: "\n").first)
+            for tampered in [all.replacingOccurrences(of: allHeader, with: listedHeader),
+                             listed.replacingOccurrences(of: listedHeader, with: allHeader),
+                             all.replacingOccurrences(of: "scope all", with: "scope unknown"),
+                             all.replacingOccurrences(of: "PreferredAuthentications publickey", with: "BatchMode yes"),
+                             all.replacingOccurrences(of: "scope all", with: "scope all\n# changed")] {
+                try Data(tampered.utf8).write(to: file)
+                XCTAssertThrowsError(try LoginHostFile.load(from: file, key: f.key))
+            }
+            edit.scope = .listed
+            _ = try await save(edit)
+            XCTAssertEqual(try LoginHostFile.load(from: file, key: f.key), .active(restricted))
+        }
+    }
+
     func testConfigRoutesOnlySelectedHostsWhenReady() throws {
         let temp = try TestDirectory(), f = LoginFixture()
         defer { withExtendedLifetime(temp) {} }
@@ -363,6 +438,8 @@ final class SSHLoginTests: XCTestCase {
         let fp = LoginSettings.fingerprint(f.key)
         let list = try LoginHostList("primary\nbackup")
         let template = try list.snippet(fingerprint: fp)
+        let all = try LoginHostList("", scope: .all)
+        let allTemplate = try all.snippet(fingerprint: fp)
         let include = root.appendingPathComponent("Library/Application Support/YubiKeyCodeSign/ssh-login.conf")
         try FileManager.default.createDirectory(at: include.deletingLastPathComponent(), withIntermediateDirectories: true)
         let original = """
@@ -381,10 +458,11 @@ final class SSHLoginTests: XCTestCase {
             AddKeysToAgent yes
         """
         let helper = "/Applications/YubiKeyCodeSign.app/Contents/MacOS/yksign-agent"
-        func effective(_ host: String, _ executable: String?) throws -> String {
+        func effective(_ host: String, _ executable: String?, allHosts: Bool = false) throws -> String {
             var prefix = ""
             if let executable {
-                try Data(template.replacingOccurrences(of: helper, with: executable).utf8).write(to: include)
+                let rules = allHosts ? allTemplate : template
+                try Data(rules.replacingOccurrences(of: helper, with: executable).utf8).write(to: include)
                 // runCommand sets HOME to the test directory, including for Include's glob expansion.
                 prefix = LoginHostList.include + "\n"
             }
@@ -395,6 +473,12 @@ final class SSHLoginTests: XCTestCase {
         }
         for host in ["primary", "backup", "unrelated"] {
             let baseline = try effective(host, nil)
+            XCTAssertEqual(try effective(host, "/usr/bin/false", allHosts: true), baseline)
+            let universal = try effective(host, "/usr/bin/true", allHosts: true)
+            XCTAssertTrue(universal.contains("identityagent /private/tmp/io.ninzero.YubiKeyCodeSign.\(getuid())/login-\(all.routes[0].id).sock"))
+            XCTAssertTrue(universal.contains("identitiesonly yes"))
+            XCTAssertTrue(universal.contains("forwardagent no"))
+            XCTAssertTrue(universal.split(separator: "\n").contains("preferredauthentications publickey"))
             XCTAssertEqual(try effective(host, "/usr/bin/false"), baseline)
             XCTAssertEqual(try effective(host, "/no-such-app/service"), baseline)
             let selected = try effective(host, "/usr/bin/true")
@@ -444,6 +528,15 @@ final class SSHLoginTests: XCTestCase {
         let env = ["SSH_AUTH_SOCK": root.appendingPathComponent("login-\(route).sock").path]
         XCTAssertThrowsError(try runCommand("/usr/bin/ssh-keygen", ["-Y", "sign", "-n", "git", "-U", "-f", file.path],
                                             in: root, env: env, input: Data("git".utf8)))
+        let all = try LoginHostList("example", scope: .all)
+        let wildcard = all.routes[0].id
+        XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: wildcard))
+        try await agent.start(key: f.key, hosts: all, available: { true }) { _ in
+            XCTFail("A probe cannot sign")
+            return SSHAgentProtocol.failure
+        }
+        XCTAssertTrue(LoginAgent.ready(in: root, fingerprint: fp, route: wildcard))
+        XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
         let declined = expectation(description: "One declined probe for the verified alias")
         try await agent.start(key: f.key, hosts: hosts, available: { false }, probeRejected: { host in
             XCTAssertEqual(host, "example")
@@ -452,6 +545,7 @@ final class SSHLoginTests: XCTestCase {
             XCTFail("A declined probe cannot sign")
             return SSHAgentProtocol.failure
         })
+        XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: wildcard))
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: changed))
         XCTAssertFalse(LoginAgent.ready(in: root, fingerprint: fp, route: route))
         await fulfillment(of: [declined], timeout: 1)
@@ -592,6 +686,29 @@ final class SSHLoginTests: XCTestCase {
             do { try connect(hosts, expect: "login.pub") }
             catch { await agent.stop(); throw error }
             if options.firstIndex(of: "rsa") != nil {
+                // The retained list has no matching alias. The wildcard still
+                // requires a probe from this ssh process and a verified binding.
+                let all = try LoginHostList("other.invalid", scope: .all)
+                let server = LoginSettings.fingerprint(try XCTUnwrap(SSHKey(line: pub)).blob)
+                try await agent.start(key: f.key, hosts: all, available: { true }) { request in
+                    XCTAssertNil(request.originalHost)
+                    XCTAssertEqual(request.hostFingerprint, server)
+                    XCTAssertEqual(request.target, "fixture")
+                    guard let signature = try? f.login.signature(for: request.message) else { return SSHAgentProtocol.failure }
+                    return SSHAgentProtocol.signed(signature, scheme: request.scheme)
+                }
+                try connect(all, expect: "login.pub")
+                XCTAssertThrowsError(try connect(all, expect: "login.pub", bypassProbe: true))
+                let skipped = expectation(description: "All-hosts probe declined without exposing an alias")
+                try await agent.start(key: f.key, hosts: all, available: { false }, probeRejected: { alias in
+                    XCTAssertNil(alias)
+                    skipped.fulfill()
+                }) { _ in
+                    XCTFail("A failed all-hosts probe must use the original agent")
+                    return SSHAgentProtocol.failure
+                }
+                try connect(all, expect: "backup.pub")
+                await fulfillment(of: [skipped], timeout: 1)
                 // Vary the user key independently of the server key and verify
                 // actual OpenSSH agent flags and signature encoding on the peer.
                 for algorithm in KeyAlgorithm.allCases where algorithm != .ed25519 {

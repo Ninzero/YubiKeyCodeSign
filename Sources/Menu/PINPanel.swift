@@ -213,7 +213,11 @@ private final class KeyRow: NSStackView {
         edgeInsets = NSEdgeInsets(top: 8, left: PanelLayout.rowInset, bottom: 8, right: PanelLayout.rowInset)
         spacing = 6
 
-        let title = operation == .saveLoginHosts ? "保存 SSH 白名单" : purpose.title
+        let title = switch operation {
+        case .saveLoginHosts(.all): "保存 SSH 范围 · 全部主机"
+        case .saveLoginHosts(.listed): "保存 SSH 白名单"
+        default: purpose.title
+        }
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 13, weight: .medium)
         name.widthAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true

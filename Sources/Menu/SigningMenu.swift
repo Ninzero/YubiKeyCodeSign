@@ -86,6 +86,7 @@ extension ServiceStatus {
         case .confirmHosts: return "待确认白名单"
         case .noHosts: return "待添加主机"
         case .ready(let count): return "就绪 · \(count) 台主机"
+        case .readyAll: return "就绪 · 全部主机"
         case .paused: return "锁屏已暂停"
         case .failed: return "暂不可用"
         }

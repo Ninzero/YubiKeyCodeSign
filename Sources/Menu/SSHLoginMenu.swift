@@ -5,7 +5,7 @@ import SwiftUI
 extension ServiceStatus {
     var sshOverviewNotice: String? {
         if ssh?.pairedKey != nil, login?.phase == .noHosts {
-            return "请先添加主机。首次使用时，请在“\(MenuPage.sshKey.title)”中复制 SSH 配置行。"
+            return "请在“管理指定主机”中添加主机或关闭限制。首次使用时，请在“\(MenuPage.sshKey.title)”中复制 SSH 配置行。"
         }
         return sshNotice
     }
@@ -18,7 +18,7 @@ extension ServiceStatus {
         default: break
         }
         switch login?.phase {
-        case .noHosts: return "请先添加使用 YubiKey 登录的主机。"
+        case .noHosts: return "请添加主机或关闭“仅允许指定主机”。"
         case .confirmHosts: return "请核对服务器白名单并重新保存。"
         case .paused: return "锁屏期间暂停 SSH 登录。"
         case .failed(let error): return error
@@ -26,6 +26,26 @@ extension ServiceStatus {
             return "重新保存白名单后，首次连接可确认服务器指纹。"
         default: return nil
         }
+    }
+}
+
+extension LoginStatus {
+    var scopeSummary: String? {
+        switch phase {
+        case .ready(let count): "\(count) 台"
+        case .readyAll: "全部主机"
+        case .noHosts: "未添加主机"
+        default: nil
+        }
+    }
+}
+
+extension LoginHostEdit {
+    var scopeDescription: String {
+        if scope == .all {
+            return text.isEmpty ? "当前接管全部主机，无需添加主机。" : "当前接管全部主机。已保存的名单暂不生效。"
+        }
+        return text.isEmpty ? "名单为空，所有主机沿用原 SSH 配置。" : "按域名或别名精确匹配，其他主机沿用原 SSH 配置。"
     }
 }
 
@@ -44,16 +64,12 @@ extension PanelPageView {
 
     private var settings: LoginSettings { model.sshSettings }
     private var binding: KeyBinding? { model.canEditBindings ? status.bindings.login : nil }
-    private var hostCount: String? {
-        if case .ready(let count) = status.login?.phase { return "\(count) 台" }
-        return nil
-    }
 
     var sshOverview: some View {
         VStack(alignment: .leading, spacing: 10) {
             section {
                 Toggle(isOn: setting(\.enabled)) {
-                    rowLabel("用 YubiKey 登录指定主机", icon: "key")
+                    rowLabel("用 YubiKey 处理 SSH 登录", icon: "key")
                 }
                 .padding(.horizontal, 12).frame(height: 38)
                 Divider()
@@ -72,7 +88,7 @@ extension PanelPageView {
             section {
                 pauseButton(.login, enabled: settings.enabled)
                 Divider()
-                row("管理指定主机", icon: "desktopcomputer", detail: hostCount) { navigation?.push(.hosts) }
+                row("管理指定主机", icon: "desktopcomputer", detail: status.login?.scopeSummary) { navigation?.push(.hosts) }
                     .disabled(!model.canEditSSHHosts)
                 Divider()
                 row("查看签名记录", icon: "clock") { navigation?.push(.sshHistory) }
@@ -91,7 +107,7 @@ extension PanelPageView {
                 Divider()
                 Button { navigation?.push(.hosts) } label: {
                     SetupRow(number: 2, title: "管理指定主机",
-                             detail: settings.enabled ? "填写连接时使用的域名或别名" : "请先开启“用 YubiKey 登录指定主机”",
+                             detail: settings.enabled ? "添加主机或选择接管全部主机" : "请先开启“用 YubiKey 处理 SSH 登录”",
                              symbol: "chevron.right")
                 }
                 .buttonStyle(PanelRowStyle())
@@ -103,11 +119,23 @@ extension PanelPageView {
     }
 
     var hosts: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: surface == .sectionWindow ? 10 : 12) {
             if model.canEditSSHHosts, let edit = model.sshStatus?.editor {
                 let names = edit.text.split(separator: "\n").map(String.init)
+                section {
+                    Toggle(isOn: Binding(get: { model.sshStatus?.editor?.scope == .listed }, set: { limited in
+                        model.setSSHScope(limited ? .listed : .all, for: edit)
+                    })) {
+                        rowLabel("仅允许指定主机", icon: "checkmark.shield")
+                        if model.sshStatus?.savingHosts == true { ProgressView().controlSize(.small) }
+                    }
+                    .padding(.horizontal, 12).frame(height: 38)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .help("切换接管范围需要登录密钥签名。请先完成白名单编辑。")
+                    .disabled(!model.canChangeSSHScope)
+                }
                 allowlist(names, id: \.self, noun: "主机", emptyIcon: "desktopcomputer",
-                          caption: names.isEmpty ? "所有主机都会沿用原 SSH 配置。" : "按域名或别名精确匹配，其他主机沿用原 SSH 配置。") { name in
+                          caption: edit.scopeDescription) { name in
                     Image(systemName: "server.rack").frame(width: 20).foregroundStyle(.secondary)
                     Text(verbatim: name).font(.system(.body, design: .monospaced))
                         .textSelection(.enabled).help(name)
@@ -120,6 +148,7 @@ extension PanelPageView {
                 hint("登录密钥就绪后可管理主机。")
             }
         }
+        .disabled(model.authenticating || model.sshStatus?.savingHosts == true || status.savingBindings)
     }
 }
 
@@ -153,6 +182,9 @@ struct SSHHostEditor: View {
                 Text(error.localizedDescription).foregroundStyle(.red)
             } else if let error = model.sshStatus?.hostSaveError {
                 Text(error).foregroundStyle(.red)
+            } else if model.sshStatus?.editor?.scope == .all {
+                Text("最多 \(LoginHostList.limit) 个主机。当前接管全部主机，重新开启限制后名单才会生效。")
+                    .foregroundStyle(.secondary)
             } else {
                 Text("最多 \(LoginHostList.limit) 个主机，精确匹配。未列出的主机沿用原 SSH 配置。")
                     .foregroundStyle(.secondary)

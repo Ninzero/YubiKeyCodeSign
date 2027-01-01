@@ -30,7 +30,7 @@ struct PanelPageView: View {
     var allowlistNotice: String? {
         switch page {
         case .gitApps: status.gitApps?.error
-        case .hosts: status.login?.phase == .noHosts ? nil : status.sshNotice
+        case .hosts: status.login?.hostSaveError ?? (status.login?.phase == .noHosts ? nil : status.sshNotice)
         default: nil
         }
     }
